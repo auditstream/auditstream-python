@@ -14,13 +14,16 @@ from decimal import Decimal
 from typing import Literal, NamedTuple, TypeAlias
 
 from auditstream._lexer import (
+    SQL_WHITESPACE,
     TAIL_WINDOW,
+    CommentSpan,
     has_marker,
+    in_tail_window,
     may_end_with_run,
     scan_tail,
 )
 from auditstream._model import ACTOR_TYPES, MAX_PAYLOAD_BYTES, Actor, Context, Scope
-from auditstream._sqlcommenter import AUDITSTREAM_KEY, find_tag
+from auditstream._sqlcommenter import AUDITSTREAM_KEY, find_tag, read_pairs
 
 __all__ = [
     "Decoded",
@@ -28,6 +31,7 @@ __all__ = [
     "decode_sql",
     "encode",
     "is_tagged",
+    "retag_sql",
     "tag_sql",
 ]
 
@@ -228,10 +232,11 @@ def is_tagged(sql: str) -> bool:
     return decode_sql(sql).actor_source == "comment"
 
 
-# The statement functions (DESIGN 2.4).
+# The statement functions: what a driver sends (DESIGN 2.4).
 
 
 _MARKER_PREFIX = AUDITSTREAM_KEY + "="
+_NEWLINES = "\n\r"
 
 
 def _append(sql: str, scope: Scope, after_line_comment: bool) -> str:
@@ -239,6 +244,15 @@ def _append(sql: str, scope: Scope, after_line_comment: bool) -> str:
     when `sql` ends inside a `--` comment ("Comment placement and grammar")."""
     separator = "\n" if after_line_comment else " "
     return f"{sql}{separator}{scope.comment}"
+
+
+def _ends_in_line_comment(sql: str, standard_conforming_strings: bool) -> bool:
+    return (
+        may_end_with_run(sql)
+        and scan_tail(
+            sql, standard_conforming_strings=standard_conforming_strings
+        ).ends_in_line_comment
+    )
 
 
 def tag_sql(
@@ -263,3 +277,123 @@ def tag_sql(
         # The lexically final comment is the one `decode_sql` reads (its body holds no `/`).
         return sql
     return _append(sql, scope, tail.ends_in_line_comment)
+
+
+class _Edit(NamedTuple):
+    """A tagged comment of the trailing run, and the text of its other pairs."""
+
+    span: CommentSpan
+    kept: list[str]
+
+
+def _edits(sql: str, run: list[CommentSpan]) -> list[_Edit]:
+    """The comments of the run that readers could extract and that hold an `auditstream`
+    key, valid or not, parsed as readers parse them (strict, then escaped)."""
+    edits: list[_Edit] = []
+    for span in run:
+        if not (span.closed and span.slash_free):
+            continue
+        body = span.body(sql)
+        if _MARKER_PREFIX + "'" not in body:
+            continue
+        pairs = read_pairs(body)
+        if pairs is None or all(pair.key != AUDITSTREAM_KEY for pair in pairs):
+            continue
+        kept = [body[pair.start : pair.end] for pair in pairs if pair.key != AUDITSTREAM_KEY]
+        edits.append(_Edit(span, kept))
+    return edits
+
+
+def _readable_as(sql: str, span: CommentSpan, encoded: str) -> bool:
+    """Readers extract `span` and read exactly one `auditstream` key, equal to `encoded`.
+
+    The caller checked that `span` is the statement's last element and holds no `/`. Its `/*`
+    must start the text or follow SQL whitespace: stricter than "does not follow `*`", as in
+    the TypeScript SDK.
+    """
+    if span.start and sql[span.start - 1] not in SQL_WHITESPACE:
+        return False
+    if not in_tail_window(sql, span.start):
+        return False
+    tag = find_tag(span.body(sql))
+    return tag.kind == "found" and tag.value == encoded
+
+
+def _dropped_start(sql: str, floor: int, span: CommentSpan) -> int:
+    """Where the text dropped with an emptied comment starts: the comment and the whitespace
+    before it, never before `floor`. When more than whitespace follows the comment, the scan
+    back stops at a line break, so the line break that ends a `--` comment stays and the text
+    after it is not pulled into that comment (TypeScript `startOfDroppedComment`)."""
+    ends_statement = sql[span.end :].strip(SQL_WHITESPACE) == ""
+    start = span.start
+    while start > floor:
+        before = sql[start - 1]
+        if before not in SQL_WHITESPACE or (not ends_statement and before in _NEWLINES):
+            break
+        start -= 1
+    return start
+
+
+def _skip_whitespace(sql: str, index: int) -> int:
+    length = len(sql)
+    while index < length and sql[index] in SQL_WHITESPACE:
+        index += 1
+    return index
+
+
+def _remove_tags(sql: str, edits: list[_Edit]) -> str:
+    """`sql` with every `auditstream` pair of `edits` removed: a comment keeps its other pairs
+    byte for byte, and a comment left without pairs goes with the whitespace before it."""
+    parts: list[str] = []
+    cursor = 0
+    for span, kept in edits:
+        if kept:
+            parts.append(sql[cursor : span.start])
+            parts.append("/*" + ",".join(kept) + "*/")
+            cursor = span.end
+            continue
+        start = _dropped_start(sql, cursor, span)
+        parts.append(sql[cursor:start])
+        # When the line break before the comment stays, drop the whitespace after the comment
+        # instead, so the text that followed it starts the next line as before.
+        if start > 0 and sql[start - 1] in _NEWLINES:
+            cursor = _skip_whitespace(sql, span.end)
+        else:
+            cursor = span.end
+    parts.append(sql[cursor:])
+    return "".join(parts)
+
+
+def retag_sql(sql: str, scope: Scope, *, standard_conforming_strings: bool = True) -> str:
+    """`sql` as a driver sends it inside `scope`: the comment that readers extract carries the
+    scope's actor ("Statements that already carry a tag").
+
+    `sql` comes back unchanged only when its final comment, which readers extract, already
+    carries the scope's encoding and no other comment of the trailing run holds an
+    `auditstream` key. Otherwise every `auditstream` pair of the trailing comments is removed
+    (other pairs, such as `traceparent`, stay), and the scope's comment is appended, so the
+    statement ends with exactly one `auditstream` key. Tags inside string literals, quoted
+    identifiers, dollar quotes, `--` comments, comments holding `/`, or before the last SQL
+    token are left as they are: readers never extract them.
+
+    `standard_conforming_strings` is the server setting: when it is off, a backslash escapes
+    in every `'…'` string.
+    """
+    if not (has_marker(sql) or may_end_with_run(sql)):
+        # No comment follows the last token and the text does not end inside a `--` comment.
+        return _append(sql, scope, after_line_comment=False)
+    tail = scan_tail(sql, standard_conforming_strings=standard_conforming_strings)
+    edits = _edits(sql, tail.run)
+    if (
+        len(edits) == 1
+        and tail.ends_with_block
+        and edits[0].span == tail.run[-1]
+        and _readable_as(sql, edits[0].span, scope.encoded)
+    ):
+        return sql
+    stripped = _remove_tags(sql, edits) if edits else sql
+    if edits:
+        after_line_comment = _ends_in_line_comment(stripped, standard_conforming_strings)
+    else:
+        after_line_comment = tail.ends_in_line_comment
+    return _append(stripped, scope, after_line_comment)
