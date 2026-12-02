@@ -92,7 +92,7 @@ own `BEGIN`/`COMMIT`/`SAVEPOINT`, which write nothing. Behind PgBouncer before 1
 
 ## psycopg2
 
-Install `psycopg2` or `psycopg2-binary` yourself; there is no extra for it.
+Install `psycopg2` or `psycopg2-binary` 2.9 or newer yourself; there is no extra for it.
 
 ```python
 from psycopg2.pool import ThreadedConnectionPool

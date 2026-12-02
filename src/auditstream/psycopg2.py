@@ -39,6 +39,12 @@ from auditstream._scope import _current
 from auditstream.errors import UnsupportedQueryError
 from auditstream.transport import outgoing
 
+# The `copy_from` rebuild sends the text psycopg2 2.9 builds (the table name quoted); older
+# versions send it unquoted, so the same call would behave differently inside a scope.
+_VERSION: str = getattr(psycopg2, "__version__", "0")  # "2.9.10 (dt dec pq3 ext lo64)"
+if tuple(int(part) for part in _VERSION.split(maxsplit=1)[0].split(".")[:2]) < (2, 9):
+    raise ImportError(f"auditstream.psycopg2 needs psycopg2 2.9 or newer, not {_VERSION}")
+
 if TYPE_CHECKING:
     from psycopg2._psycopg import _Vars
     from psycopg2.sql import Composable

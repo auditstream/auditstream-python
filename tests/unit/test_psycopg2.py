@@ -50,3 +50,19 @@ def test_without_psycopg2_the_import_error_names_both_packages() -> None:
         [sys.executable, "-c", blocked], capture_output=True, text=True, check=True
     ).stdout
     assert "install psycopg2 or psycopg2-binary" in out
+
+
+def test_psycopg2_older_than_2_9_is_refused_at_import() -> None:
+    """The `copy_from` rebuild sends the text of psycopg2 2.9 (the table name quoted)."""
+    old = (
+        "import psycopg2\n"
+        "psycopg2.__version__ = '2.8.6 (dt dec pq3 ext lo64)'\n"
+        "try:\n"
+        "    import auditstream.psycopg2\n"
+        "except ImportError as error:\n"
+        "    print(error)\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", old], capture_output=True, text=True, check=True
+    ).stdout
+    assert "needs psycopg2 2.9 or newer, not 2.8.6" in out
