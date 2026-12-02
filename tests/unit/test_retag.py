@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from auditstream import Scope
+from auditstream import Scope, audit
 from auditstream.transport import Outgoing, decode_sql, outgoing, retag_sql, tag_sql
 from tests.support.tags import auditstream_keys, run_pairs
 
@@ -62,6 +62,12 @@ def test_tag_sql_appends(sql: str, expected: str) -> None:
 def test_tag_sql_without_scope_returns_the_text() -> None:
     assert tag_sql("SELECT 1") == "SELECT 1"
     assert tag_sql("SELECT 1", None) == "SELECT 1"
+
+
+def test_tag_sql_defaults_to_the_current_scope() -> None:
+    with audit.scope(A.actor):
+        assert tag_sql("SELECT 1") == f"SELECT 1 {A.comment}"
+        assert tag_sql("SELECT 1", B) == f"SELECT 1 {B.comment}"
 
 
 @pytest.mark.parametrize(
