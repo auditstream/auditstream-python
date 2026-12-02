@@ -215,8 +215,10 @@ class Auditstream:
         """Decorator: `view` runs without an actor even when `required` is set. The mark is an
         attribute that `functools.wraps` copies, so decorators applied above it keep it."""
         self._exempt.add(view)
+        # The mark names the extensions that exempt the view (by their set of exempt views), so
+        # an exemption by one extension never exempts the view on another one's app.
         with contextlib.suppress(AttributeError, TypeError):
-            setattr(view, _EXEMPT, True)
+            setattr(view, _EXEMPT, (*getattr(view, _EXEMPT, ()), self._exempt))
         return view
 
 
@@ -234,7 +236,9 @@ def _is_exempt(app: Flask, settings: _Settings) -> bool:
         return False
     if view is settings.static_view or _is_blueprint_static(view):
         return True
-    return view in settings.exempt or getattr(view, _EXEMPT, False) is True
+    return view in settings.exempt or any(
+        mark is settings.exempt for mark in getattr(view, _EXEMPT, ())
+    )
 
 
 def _is_blueprint_static(view: Callable[..., Any]) -> bool:

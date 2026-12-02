@@ -451,3 +451,21 @@ def test_exempt_survives_a_wrapping_decorator_and_redirects_need_no_actor() -> N
     assert client.get("/health/").data == b"ok"
     # The trailing-slash redirect runs no view.
     assert client.get("/health").status_code == 308
+
+
+def test_an_exemption_belongs_to_the_extension_that_made_it() -> None:
+    """A view exempted by one extension is not exempt on another extension's app."""
+    lenient = Auditstream(actor=header_actor)
+    strict = Auditstream(actor=header_actor, required=True)
+
+    @lenient.exempt
+    def view() -> str:
+        return "ran"
+
+    first, second = Flask("first"), Flask("second")
+    for app in (first, second):
+        app.add_url_rule("/", "view", view)
+    lenient.init_app(first, required=True)
+    strict.init_app(second)
+    assert first.test_client().get("/").status_code == 200
+    assert second.test_client().get("/").status_code == 401
