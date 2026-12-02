@@ -16,14 +16,14 @@ import random
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
 from auditstream import audit
-from auditstream.psycopg import AsyncAuditConnection, AuditConnection
+from auditstream.psycopg import AsyncAuditConnection, AuditConnection, _guards
 from tests.support import db
 from tests.support.db import Database
 
@@ -192,12 +192,15 @@ def test_pool_of_one_hands_the_connection_to_a_waiter(database: Database) -> Non
                 held.set()
                 wait_until(lambda: pool.get_stats().get("requests_waiting", 0) >= 1)
                 conn.execute(INSERT, (run, holder and holder["id"]))
+                # DESIGN 3.4: read in the same transaction, which PgBouncer keeps on one server.
+                assert conn.execute(PREPARED_TAGS).fetchone() == (0,)
 
         def wait(_: int) -> None:
             assert held.wait(10)
             with scope_of(waiter), pool.connection() as conn:
                 used.append(conn)
                 conn.execute(INSERT, (run, waiter and waiter["id"]))
+                assert conn.execute(PREPARED_TAGS).fetchone() == (0,)
 
         in_threads(2, lambda worker: (hold if worker == 0 else wait)(worker))
 
@@ -206,6 +209,11 @@ def test_pool_of_one_hands_the_connection_to_a_waiter(database: Database) -> Non
             handover(holder, waiter)
     assert len({id(conn) for conn in used}) == 1  # one connection, handed over each time
     assert_attributed(run, 2 * len(HANDOVERS))
+
+
+async def assert_no_tag_prepared(conn: Any) -> None:
+    cur = await conn.execute(PREPARED_TAGS)
+    assert await cur.fetchone() == (0,)
 
 
 def test_async_pool_of_one_hands_the_connection_to_a_waiting_task(database: Database) -> None:
@@ -227,12 +235,14 @@ def test_async_pool_of_one_hands_the_connection_to_a_waiting_task(database: Data
                 while pool.get_stats().get("requests_waiting", 0) < 1:
                     await asyncio.sleep(0.005)
                 await conn.execute(INSERT, (run, holder and holder["id"]))
+                await assert_no_tag_prepared(conn)
 
         async def wait() -> None:
             await held.wait()
             async with scope_of(waiter), pool.connection() as conn:
                 used.append(conn)
                 await conn.execute(INSERT, (run, waiter and waiter["id"]))
+                await assert_no_tag_prepared(conn)
 
         await asyncio.wait_for(asyncio.gather(hold(), wait()), 10)
 
@@ -262,12 +272,21 @@ def test_executemany_while_another_thread_uses_the_connection(database: Database
     run = str(uuid.uuid4())
     with AuditConnection.connect(database.dsn, prepare_threshold=0) as conn:
 
+        def overlapping(rows: list[tuple[str, str]]) -> Iterator[tuple[str, str]]:
+            """psycopg reads the rows inside the guard and the connection lock: wait until the
+            other executemany thread holds the guard too, so it has two holders every run."""
+            wait_until(lambda: _guards.get(conn, (0, None))[0] >= 2)
+            yield from rows
+
         def work(worker: int) -> None:
+            first = True
             if worker < 2:
                 writer = ("alice", "carol")[worker]
                 with audit.scope({"type": "user", "id": writer}):
                     for _ in range(20):
-                        conn.cursor().executemany(INSERT, [(run, writer)] * 5)
+                        rows = [(run, writer)] * 5
+                        conn.cursor().executemany(INSERT, overlapping(rows) if first else rows)
+                        first = False
                 return
             for statement in range(40):
                 if statement % 2:
