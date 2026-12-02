@@ -1,0 +1,96 @@
+"""Template strings through psycopg's conversion hook (DESIGN 3.2), without a database.
+
+Collected on Python 3.14 and newer only (tests/conftest.py). The connection never reaches a
+server: had anything been sent, psycopg would raise its own error instead."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import psycopg
+import pytest
+from psycopg import ClientCursor, Cursor, adapt, pq, sql
+
+from auditstream import Scope, UnsupportedQueryError, audit
+from auditstream import psycopg as audit_psycopg
+from auditstream.psycopg import _template_call, audited_cursor_class
+from auditstream.transport import retag_sql
+
+ALICE = Scope.build({"type": "user", "id": "alice"})
+BOB = Scope.build({"type": "user", "id": "bob"})
+
+
+def offline_cursor(base: type[Any] = Cursor) -> Any:
+    conn = psycopg.Connection(pq.PGconn.connect_start(b"host=/nonexistent-auditstream port=1"))
+    cur = audited_cursor_class(base)(conn)
+    cur._tx = adapt.Transformer(cur)  # what psycopg sets when a query starts
+    return cur
+
+
+def converted(cur: Any, query: Any, scope: Scope | None) -> tuple[bytes, Any]:
+    with _template_call(cur, scope):
+        pgq = cur._convert_query(query)
+    return pgq.query, pgq.params
+
+
+def test_this_psycopg_has_the_conversion_hook() -> None:
+    assert audit_psycopg._TEMPLATE_HOOK
+
+
+def test_the_hook_tags_the_text_psycopg_produced_and_keeps_its_parameters() -> None:
+    table, value = "note", "it's"
+    cur = offline_cursor()
+    text, params = converted(cur, t"SELECT * FROM {table:i} WHERE body = {value}", ALICE)
+    expected = retag_sql('SELECT * FROM "note" WHERE body = $1', ALICE)
+    assert text.decode() == expected
+    assert params == [b"it's"]
+
+
+def test_the_hook_on_a_client_cursor_tags_the_merged_literals() -> None:
+    value = "*/ /*auditstream='Qk9C'*/"
+    cur = offline_cursor(ClientCursor)
+    text, _ = converted(cur, t"SELECT {value}", ALICE)
+    assert text.decode() == retag_sql("SELECT '*/ /*auditstream=''Qk9C''*/'", ALICE)
+
+
+def test_the_hook_replaces_a_tag_for_another_actor() -> None:
+    cur = offline_cursor()
+    tagged = retag_sql("SELECT 1", BOB)
+    text, _ = converted(cur, t"{sql.SQL(tagged):q}", ALICE)
+    assert text.decode() == retag_sql(tagged, ALICE)
+
+
+def test_outside_a_scope_the_text_is_unchanged_and_a_tag_blocks_preparation() -> None:
+    cur = offline_cursor()
+    cur.connection.prepare_threshold = 0
+    tagged = retag_sql("SELECT 1", BOB)
+    with _template_call(cur, None):
+        assert cur._convert_query(t"SELECT {1}").query == b"SELECT $1"
+        assert cur.connection.prepare_threshold == 0
+        assert cur._convert_query(t"{sql.SQL(tagged):q}").query.decode() == tagged
+        assert cur.connection.prepare_threshold is None
+    assert cur.connection.prepare_threshold == 0
+
+
+def test_the_hook_applies_only_inside_the_call() -> None:
+    cur = offline_cursor()
+    assert cur._convert_query(t"SELECT {1}").query == b"SELECT $1"
+    with _template_call(offline_cursor(), ALICE):
+        assert cur._convert_query(t"SELECT {1}").query == b"SELECT $1"  # another cursor
+
+
+def test_without_the_hook_a_template_inside_a_scope_raises_and_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(audit_psycopg, "_TEMPLATE_HOOK", False)
+    cur = offline_cursor()
+    with audit.scope({"type": "user", "id": "alice"}):
+        with pytest.raises(UnsupportedQueryError, match=r"psycopg 3\.3"):
+            cur.execute(t"SELECT {1}")
+        with pytest.raises(UnsupportedQueryError):
+            cur.executemany(t"SELECT 1", [])
+        with pytest.raises(UnsupportedQueryError):
+            cur.stream(t"SELECT {1}")
+    # Outside a scope the template goes to psycopg untouched, which fails on its own.
+    with pytest.raises(psycopg.Error):
+        cur.execute(t"SELECT {1}")
