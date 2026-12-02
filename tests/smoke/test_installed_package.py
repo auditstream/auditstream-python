@@ -40,7 +40,8 @@ from auditstream.transport import decode_sql, encode, outgoing, retag_sql, tag_s
 STATEMENT = "UPDATE invoice SET status = $1 WHERE id = $2"
 
 # Worked example 1 (spec/transport.md, "Worked examples"). The spec says 30 bytes and 40
-# characters; its texts are 29 and 39, which is what this checks.
+# characters; its texts are 29 and 39 (ceil(29 * 4 / 3) = 39), which is what this checks. A spec
+# erratum, to be reported on auditstream/auditstream by a maintainer (this run calls no GitHub).
 USER_JSON = '{"type":"user","id":"usr_42"}'
 USER_TAG = "eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0"
 
