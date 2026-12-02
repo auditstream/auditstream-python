@@ -469,3 +469,12 @@ def test_an_exemption_belongs_to_the_extension_that_made_it() -> None:
     strict.init_app(second)
     assert first.test_client().get("/").status_code == 200
     assert second.test_client().get("/").status_code == 401
+
+
+def test_the_hook_run_twice_by_hand_still_resets_on_teardown() -> None:
+    app, _ = make_app()
+    with app.test_request_context("/me", headers=as_("mallory")):
+        app.preprocess_request()
+        app.preprocess_request()
+        assert current_id() == "mallory"
+    assert audit.current() is None

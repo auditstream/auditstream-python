@@ -267,8 +267,13 @@ def _open_scope() -> None:
     # A request context pushed by hand (a test_request_context, or one inside a request): its
     # scope, or its lack of one, is reset by its teardown, as it would outlive it in the
     # caller's context. The token goes on the request object, which nested contexts never share.
+    # The hook may run twice (preprocess_request called again): the first token is kept, so
+    # teardown restores what was there before the context. If an application teardown function
+    # raises before this one runs (it runs last), Flask stops its teardown and the scope stays.
     scope = None if actor is None else _build(settings, actor)
-    setattr(request, _TOKEN, _current.set(scope))
+    token = _current.set(scope)
+    if getattr(request, _TOKEN, None) is None:
+        setattr(request, _TOKEN, token)
 
 
 def _build(settings: _Settings, actor: Actor | Mapping[str, object]) -> Scope:
