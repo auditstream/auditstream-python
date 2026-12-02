@@ -1,6 +1,7 @@
 """The Flask extension against the database, with Flask's test client (DESIGN 6 and 7): what each
 request writes through an audited psycopg 3 or psycopg2 connection is recorded with that
-request's actor, or with none, also from an error handler and while a response streams.
+request's actor, or with none, also from an error handler, while a response streams, from
+async views (psycopg 3 sync and async, psycopg2), and through Flask-SQLAlchemy sessions.
 
 Every write commits on its own connection, so the checks read committed rows of the test's
 `run` from another connection, which works through PgBouncer in transaction mode too.
@@ -8,6 +9,7 @@ Every write commits on its own connection, so the checks read committed rows of 
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Iterator
 from typing import Any
@@ -15,11 +17,18 @@ from typing import Any
 import pytest
 from flask import Flask, Request, stream_with_context
 from flask import request as flask_request
+from flask_sqlalchemy import SQLAlchemy
+from psycopg.conninfo import conninfo_to_dict
+from sqlalchemy import insert, text
 
 from auditstream.flask import Auditstream
+from auditstream.psycopg import AsyncAuditConnection
 from tests.support import db
 from tests.support.db import Database
 from tests.support.drivers import DRIVERS, PREPARED_TAGS, connect
+from tests.support.orm import note
+
+pytestmark = pytest.mark.usefixtures("sqlalchemy_line")
 
 ACTOR = "X-Test-Actor"
 
@@ -43,6 +52,7 @@ def app(request: pytest.FixtureRequest, database: Database) -> Flask:
     is the request's actor header, written by the same statement."""
     driver = request.param
     app = Flask(__name__)
+    app.config["DRIVER"] = driver
 
     def write(run: str, body: str, writer: str | None = None) -> None:
         conn = connect(driver, database.dsn)
@@ -82,6 +92,28 @@ def app(request: pytest.FixtureRequest, database: Database) -> Flask:
                 yield f"{i},"
 
         return stream_with_context(chunks()) if "context" in flask_request.args else chunks()
+
+    async def write_async(run: str, body: str) -> None:
+        conn = await AsyncAuditConnection.connect(database.dsn, prepare_threshold=0)
+        try:
+            cur = await conn.execute(
+                "INSERT INTO note (run, writer, body) VALUES (%s, %s, %s) RETURNING id",
+                (run, flask_request.headers.get(ACTOR), body),
+            )
+            await cur.fetchall()
+            cur = await conn.execute(PREPARED_TAGS)
+            assert await cur.fetchall() == [(0,)]
+            await conn.commit()
+        finally:
+            await conn.close()
+
+    @app.post("/async/<run>")
+    async def create_async(run: str) -> str:
+        write(run, "async view")
+        if driver == "psycopg":
+            # Two tasks at once, each with a copy of the request's context.
+            await asyncio.gather(write_async(run, "task 1"), write_async(run, "task 2"))
+        return "created"
 
     ext = Auditstream(app, actor=header_actor, required=True)
 
@@ -133,3 +165,63 @@ def test_streamed_writes_carry_the_actor_of_their_request(app: Flask, run: str, 
     alice.close()
     bob.close()
     assert_attributed(run, 6)
+
+
+def test_async_views_write_with_the_actor_of_the_request(app: Flask, run: str) -> None:
+    client = app.test_client()
+    for writer in ("alice", "bob"):
+        assert client.post(f"/async/{run}", headers=as_(writer)).status_code == 200
+    assert client.post(f"/async/{run}").status_code == 401
+    per_request = 3 if app.config["DRIVER"] == "psycopg" else 1
+    assert_attributed(run, 2 * per_request)
+
+
+@pytest.fixture(params=DRIVERS)
+def sqlalchemy_app(request: pytest.FixtureRequest, database: Database) -> Iterator[Flask]:
+    """A Flask-SQLAlchemy app with a default engine and a second bind, each with a pool of one
+    connection that every request reuses; a view writes through the session on each."""
+    driver = request.param
+    app = Flask(__name__)
+    connect_args: dict[str, Any] = conninfo_to_dict(database.dsn)
+    if driver == "psycopg":
+        connect_args["prepare_threshold"] = 0
+    options = {"connect_args": connect_args, "pool_size": 1, "max_overflow": 0}
+    app.config |= {
+        "SQLALCHEMY_DATABASE_URI": f"postgresql+{driver}://",
+        "SQLALCHEMY_BINDS": {"other": {"url": f"postgresql+{driver}://", **options}},
+        "SQLALCHEMY_ENGINE_OPTIONS": options,
+    }
+    db = SQLAlchemy()
+    db.init_app(app)
+    Auditstream(app, actor=header_actor, sqlalchemy=db)
+
+    @app.post("/notes/<run>")
+    def create(run: str) -> str:
+        writer = flask_request.headers.get(ACTOR)
+        for bind in (None, "other"):
+            db.session.execute(
+                insert(note).values(run=run, writer=writer, body=f"bind {bind}"),
+                bind_arguments={"bind": db.engines[bind]},
+            )
+            prepared = db.session.execute(
+                text(PREPARED_TAGS), bind_arguments={"bind": db.engines[bind]}
+            )
+            assert prepared.all() == [(0,)]
+        db.session.commit()
+        return "created"
+
+    yield app
+    with app.app_context():
+        for engine in db.engines.values():
+            engine.dispose()
+
+
+def test_flask_sqlalchemy_sessions_write_with_the_actor_of_the_request(
+    sqlalchemy_app: Flask, run: str
+) -> None:
+    client = sqlalchemy_app.test_client()
+    # The same pooled connection of each engine serves every request in turn.
+    for writer in ("alice", "bob", None, "alice"):
+        headers = {} if writer is None else as_(writer)
+        assert client.post(f"/notes/{run}", headers=headers).status_code == 200
+    assert_attributed(run, 8)
