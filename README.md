@@ -9,6 +9,45 @@ SQL statement carries the actor as a trailing sqlcommenter comment, as the
 [Auditstream specification](https://github.com/auditstream/auditstream/tree/main/spec) defines,
 and the PostgreSQL triggers that `auditstream init` installs record it in the history.
 
+Targets the [Auditstream specification 0.2.1](https://github.com/auditstream/auditstream/tree/spec-v0.2.1/spec)
+(`spec-v0.2.1`). Python 3.11 to 3.14, PostgreSQL 15 to 19, directly or through PgBouncer in
+transaction mode.
+
+## Quick start
+
+1. Install the [`auditstream` CLI](https://auditstream.dev/docs/getting-started/), generate the
+   capture migration with `auditstream init --table public.invoice`, and apply it on a direct
+   (not pooled) PostgreSQL connection with your migration tool or `psql`.
+2. Install the SDK with the extra of your driver. The core has no dependencies.
+
+   ```sh
+   pip install "auditstream[psycopg]"
+   ```
+
+3. Run your writes inside an actor scope:
+
+   ```python
+   from auditstream import audit
+   from auditstream.psycopg import AuditConnection
+
+   with AuditConnection.connect(dsn) as conn:
+       with audit.scope({"type": "user", "id": "usr_42"}):
+           conn.execute("UPDATE invoice SET status = %s WHERE id = %s", ("paid", 1))
+   ```
+
+   PostgreSQL receives the statement with the actor in a trailing comment, never as a prepared
+   statement:
+
+   ```sql
+   UPDATE invoice SET status = $1 WHERE id = $2 /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/
+   ```
+
+4. Read who made the change: `SELECT actor, actor_source FROM auditstream.changes` gives
+   `{"id": "usr_42", "type": "user"}` and `comment`.
+
+A trailing comment is an assertion by the application, not authentication: the scope is set by
+your code from an identity it has already checked.
+
 ## Scopes
 
 ```python
