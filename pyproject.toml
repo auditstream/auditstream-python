@@ -24,9 +24,11 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-# 3.2 adds RawCursor, which the conformance runner uses. The sqlalchemy and flask extras are
-# declared by the phases that implement them: an extra that installs nothing is not published.
+# 3.2 adds RawCursor, which the conformance runner uses. The flask extra is declared by the
+# phase that implements it: an extra that installs nothing is not published. sqlalchemy has no
+# upper bound: 2.0 and 2.1 are both supported and tested.
 psycopg = ["psycopg>=3.2"]
+sqlalchemy = ["sqlalchemy>=2.0.30"]
 
 [project.urls]
 Homepage = "https://auditstream.dev"
