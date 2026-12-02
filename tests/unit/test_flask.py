@@ -393,6 +393,44 @@ def test_only_flask_static_views_are_exempt() -> None:
     assert client.post("/admin/static-pages").status_code == 401
 
 
+def test_a_context_pushed_after_an_earlier_hook_stopped_the_request_is_reset() -> None:
+    """An earlier before_request function stops the request before the extension's hook; a
+    context pushed by hand in the error handler must not leave its actor to the request."""
+    app = Flask(__name__)
+    app.add_url_rule("/me", "me", lambda: {"id": current_id()})
+
+    @app.before_request
+    def authenticate() -> None:
+        if ACTOR not in request.headers:
+            raise LookupError
+
+    Auditstream(app, actor=header_actor)
+
+    @app.errorhandler(LookupError)
+    def handle(error: LookupError) -> tuple[dict[str, Any], int]:
+        with app.test_request_context("/me", headers=as_("mallory")):
+            app.preprocess_request()
+            inside = current_id()
+        return {"inside": inside, "after": current_id()}, 403
+
+    assert app.test_client().get("/me").json == {"inside": "mallory", "after": None}
+
+
+def test_a_context_pushed_inside_a_request_without_an_actor_has_none() -> None:
+    """A context pushed by hand is a request of its own: no actor means no scope inside it."""
+    app, _ = make_app()
+
+    @app.get("/nested")
+    def nested() -> dict[str, Any]:
+        with app.test_request_context("/me"):
+            app.preprocess_request()
+            inside = current_id()
+        return {"inside": inside, "after": current_id()}
+
+    got = app.test_client().get("/nested", headers=as_("alice"))
+    assert got.json == {"inside": None, "after": "alice"}
+
+
 def test_exempt_survives_a_wrapping_decorator_and_redirects_need_no_actor() -> None:
     app, ext = make_app(required=True)
 
