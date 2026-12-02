@@ -39,6 +39,7 @@ from auditstream import (
 from auditstream.psycopg import AuditConnection
 from tests.support import db, spec
 from tests.support.db import Database
+from tests.support.drivers import PREPARED_TAGS
 from tests.support.tags import auditstream_keys, run_pairs
 
 ENCODE_ERRORS: dict[str, type[AuditstreamError]] = {
@@ -53,10 +54,6 @@ SEED = (
 )
 SET_LOCAL = "SELECT pg_catalog.set_config(%s, %s, true)"
 CURRENT_ACTOR_SETTING = "SELECT current_setting('auditstream.actor', true)"
-PREPARED_TAGS = (
-    "SELECT count(*) FROM pg_prepared_statements"
-    " WHERE statement LIKE '%' || 'auditstream' || '=' || '%'"
-)
 
 
 def run_encode(case: spec.Case, request: pytest.FixtureRequest) -> None:

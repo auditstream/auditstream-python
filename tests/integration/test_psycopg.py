@@ -22,15 +22,12 @@ from auditstream.psycopg import (
 from auditstream.transport import decode_sql, tag_sql
 from tests.support import db
 from tests.support.db import Database
+from tests.support.drivers import PREPARED_TAGS
 from tests.support.tags import auditstream_keys
 
 ALICE = {"type": "user", "id": "alice"}
 BOB = {"type": "user", "id": "bob"}
 INSERT = "INSERT INTO note (run, writer, body) VALUES (%s, %s, 'x')"
-PREPARED_TAGS = (
-    "SELECT count(*) FROM pg_prepared_statements"
-    " WHERE statement LIKE '%' || 'auditstream' || '=' || '%'"
-)
 
 
 def tagged_for(text: str, actor_id: str) -> bool:

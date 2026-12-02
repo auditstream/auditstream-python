@@ -28,14 +28,10 @@ from auditstream import audit
 from auditstream.psycopg import AsyncAuditConnection, AuditConnection, _guards
 from tests.support import db, drivers
 from tests.support.db import Database
-from tests.support.drivers import DRIVERS
+from tests.support.drivers import DRIVERS, PREPARED_TAGS
 
 INSERT = "INSERT INTO note (run, writer, body) VALUES (%s, %s, 'x')"
 SLOW_INSERT = "INSERT INTO note (run, writer, body) SELECT %s, %s, 'x' FROM pg_sleep(%s)"
-PREPARED_TAGS = (
-    "SELECT count(*) FROM pg_prepared_statements"
-    " WHERE statement LIKE '%' || 'auditstream' || '=' || '%'"
-)
 THREADS = 64
 STATEMENTS = 25
 
