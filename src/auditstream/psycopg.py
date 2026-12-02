@@ -1,0 +1,456 @@
+"""psycopg 3 integration (DESIGN 3.1 and 3.2): every statement sent inside a scope carries the
+scope's tag, and no statement that may carry a tag is ever prepared on the server.
+
+Use `AuditConnection` / `AsyncAuditConnection` as the connection class, or `instrument(conn)` an
+existing connection::
+
+    conn = AuditConnection.connect(dsn)
+    pool = ConnectionPool(dsn, connection_class=AuditConnection)  # or configure=instrument
+    apool = AsyncConnectionPool(dsn, connection_class=AsyncAuditConnection)
+
+The actor is read when `execute`, `executemany`, `stream` or `copy` is called, in the calling
+thread or task. Not tagged, as the spec asks an adapter to document: server-side cursors
+(`conn.cursor(name=...)`), whose writes can only come from functions run by a later `FETCH`
+(use `SET_CONFIG_SQL` in the transaction there), and psycopg's own `BEGIN`, `COMMIT` and
+`SAVEPOINT`, which write no rows.
+
+Template strings (Python 3.14, psycopg 3.3 or newer): psycopg converts the template as it would
+without Auditstream, and the SQL text that results is tagged; its parameters are sent unchanged.
+"""
+
+from __future__ import annotations
+
+import functools
+import inspect
+import sys
+import threading
+from collections.abc import AsyncIterator, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any, Self, TypeVar, cast
+from weakref import WeakKeyDictionary
+
+import psycopg
+from psycopg import (
+    AsyncConnection,
+    AsyncCursor,
+    AsyncServerCursor,
+    BaseConnection,
+    Connection,
+    Cursor,
+    ServerCursor,
+    sql,
+)
+from psycopg.abc import Params, Query
+from psycopg.rows import Row
+
+from auditstream._model import Scope
+from auditstream._scope import _current
+from auditstream.errors import UnsupportedQueryError
+from auditstream.transport import outgoing
+
+if TYPE_CHECKING:
+    from contextlib import _AsyncGeneratorContextManager, _GeneratorContextManager
+
+    from psycopg._queries import PostgresQuery
+    from psycopg.copy import AsyncCopy, AsyncWriter, Copy, Writer
+
+__all__ = [
+    "AsyncAuditConnection",
+    "AsyncAuditCursorMixin",
+    "AuditConnection",
+    "AuditCursorMixin",
+    "audited_cursor_class",
+    "instrument",
+]
+
+AnyCursor = Cursor[Any] | AsyncCursor[Any]
+AnyConnection = BaseConnection[Any]
+
+# --- Query text -------------------------------------------------------------------------------
+
+if sys.version_info >= (3, 14):
+    from string.templatelib import Template
+
+    def _is_template(query: object) -> bool:
+        return isinstance(query, Template)
+else:
+
+    def _is_template(query: object) -> bool:
+        return False
+
+
+def _hook_available() -> bool:
+    """psycopg turns a template into SQL text in `_convert_query(query, params)` (3.3 or newer).
+    It is not public API: when it is missing or changed, a template inside a scope raises
+    `UnsupportedQueryError` rather than going out untagged."""
+    if sys.version_info < (3, 14):
+        return False
+    try:
+        major, minor = (int(part) for part in psycopg.__version__.split(".")[:2])
+    except ValueError:
+        return False
+    hook = getattr(Cursor, "_convert_query", None)
+    if (major, minor) < (3, 3) or hook is None:
+        return False
+    return list(inspect.signature(hook).parameters) == ["self", "query", "params"]
+
+
+_TEMPLATE_HOOK = _hook_available()
+
+
+def _standard_conforming_strings(cur: AnyCursor) -> bool:
+    return cur.connection.info.parameter_status("standard_conforming_strings") != "off"
+
+
+def _sql_text(cur: AnyCursor, query: Query, scope: Scope | None) -> tuple[Query, bool]:
+    """The query to send and whether it may be prepared (step 2 and 3 of DESIGN 3.1)."""
+    encoding = cur.connection.info.encoding
+    if isinstance(query, str):
+        text = query
+    elif isinstance(query, bytes):
+        text = query.decode(encoding, "surrogateescape")
+    elif isinstance(query, sql.Composable):
+        text = query.as_bytes(cur).decode(encoding, "surrogateescape")
+    else:
+        raise TypeError(f"unsupported query type: {type(query).__name__}")
+    out = outgoing(text, scope, standard_conforming_strings=_standard_conforming_strings(cur))
+    if out.text == text:
+        return query, out.may_prepare
+    if isinstance(query, str):
+        return out.text, out.may_prepare
+    return out.text.encode(encoding, "surrogateescape"), out.may_prepare
+
+
+# --- The no-prepare guard ---------------------------------------------------------------------
+
+_guard_lock = threading.Lock()
+_guards: WeakKeyDictionary[AnyConnection, tuple[int, int | None]] = WeakKeyDictionary()
+
+
+def _hold(conn: AnyConnection) -> None:
+    with _guard_lock:
+        count, saved = _guards.get(conn, (0, conn.prepare_threshold))
+        if count == 0:
+            conn.prepare_threshold = None
+        _guards[conn] = (count + 1, saved)
+
+
+def _release(conn: AnyConnection) -> None:
+    with _guard_lock:
+        count, saved = _guards[conn]
+        if count == 1:
+            del _guards[conn]
+            conn.prepare_threshold = saved
+        else:
+            _guards[conn] = (count - 1, saved)
+
+
+@contextmanager
+def _no_prepare(conn: AnyConnection) -> Iterator[None]:
+    """No statement of `conn` is prepared meanwhile: psycopg's `executemany` asks for a prepared
+    statement and only `prepare_threshold = None` stops it. Counted per connection, so the
+    threshold comes back when the last holder leaves; another thread using the connection
+    meanwhile only loses preparation, which is always safe."""
+    _hold(conn)
+    try:
+        yield
+    finally:
+        _release(conn)
+
+
+# --- Template strings -------------------------------------------------------------------------
+
+
+class _Pending:
+    """A template call in progress on `cursor`: its converted text is tagged for `scope`."""
+
+    __slots__ = ("cursor", "held", "scope")
+
+    def __init__(self, cursor: AnyCursor, scope: Scope | None) -> None:
+        self.cursor = cursor
+        self.scope = scope
+        self.held = False
+
+    def apply(self, pgq: PostgresQuery) -> None:
+        encoding = self.cursor.connection.info.encoding
+        text = pgq.query.decode(encoding, "surrogateescape")
+        scs = _standard_conforming_strings(self.cursor)
+        out = outgoing(text, self.scope, standard_conforming_strings=scs)
+        pgq.query = out.text.encode(encoding, "surrogateescape")
+        if not out.may_prepare and not self.held:
+            # The prepare decision follows the conversion inside the same psycopg call.
+            _hold(self.cursor.connection)
+            self.held = True
+
+
+_pending: ContextVar[_Pending | None] = ContextVar("auditstream_pending_template", default=None)
+
+
+def _require_hook(scope: Scope | None) -> None:
+    if scope is not None and not _TEMPLATE_HOOK:
+        raise UnsupportedQueryError(
+            "a template string query needs psycopg 3.3 or newer with its query conversion "
+            "step, which this psycopg does not have; pass the query as str or sql.SQL"
+        )
+
+
+@contextmanager
+def _template_call(cur: AnyCursor, scope: Scope | None) -> Iterator[None]:
+    _require_hook(scope)
+    if not _TEMPLATE_HOOK:
+        yield
+        return
+    pending = _Pending(cur, scope)
+    token = _pending.set(pending)
+    try:
+        yield
+    finally:
+        _pending.reset(token)
+        if pending.held:
+            _release(cur.connection)
+
+
+def _convert_hook(cur: AnyCursor, pgq: PostgresQuery) -> PostgresQuery:
+    pending = _pending.get()
+    if pending is not None and pending.cursor is cur:
+        pending.apply(pgq)
+    return pgq
+
+
+def _template_copy_text(cur: AnyCursor, statement: Query, params: Params | None) -> bytes:
+    """A template for `copy`, rendered client-side as psycopg's `copy` renders it."""
+    if params is not None:
+        raise TypeError("'copy()' with string template query doesn't support parameters")
+    return sql.as_bytes(statement, cur)
+
+
+# --- Cursors ----------------------------------------------------------------------------------
+
+
+class AuditCursorMixin(Cursor[Row]):
+    """Tags `execute`, `executemany`, `stream` and `copy` with the active scope. Combined with
+    any `Cursor` subclass by `audited_cursor_class`."""
+
+    __slots__ = ()
+
+    def execute(
+        self,
+        query: Query,
+        params: Params | None = None,
+        *,
+        prepare: bool | None = None,
+        binary: bool | None = None,
+    ) -> Self:
+        scope = _current.get()
+        run = cast(Any, super().execute)
+        if _is_template(query):
+            with _template_call(self, scope):
+                run(query, params, prepare=False if scope else prepare, binary=binary)
+            return self
+        text, may_prepare = _sql_text(self, query, scope)
+        run(text, params, prepare=prepare if may_prepare else False, binary=binary)
+        return self
+
+    def executemany(
+        self, query: Query, params_seq: Iterable[Params], *, returning: bool = False
+    ) -> None:
+        scope = _current.get()
+        if _is_template(query):
+            with _template_call(self, scope):
+                return super().executemany(query, params_seq, returning=returning)
+        text, may_prepare = _sql_text(self, query, scope)
+        if may_prepare:
+            return super().executemany(text, params_seq, returning=returning)
+        with _no_prepare(self.connection):
+            return super().executemany(text, params_seq, returning=returning)
+
+    def stream(
+        self,
+        query: Query,
+        params: Params | None = None,
+        *,
+        binary: bool | None = None,
+        size: int = 1,
+    ) -> Iterator[Row]:
+        # Not a generator: the scope is read now, when the caller invokes stream.
+        scope = _current.get()
+        if _is_template(query):
+            if scope is None:
+                return super().stream(query, params, binary=binary, size=size)
+            _require_hook(scope)
+            return self._stream_template(query, params, scope, binary, size)
+        text, _ = _sql_text(self, query, scope)
+        return super().stream(text, params, binary=binary, size=size)
+
+    def _stream_template(
+        self, query: Query, params: Params | None, scope: Scope, binary: bool | None, size: int
+    ) -> Iterator[Row]:
+        rows = super().stream(query, params, binary=binary, size=size)
+        with _template_call(self, scope):
+            first = next(rows, _END)  # psycopg sends the query on the first step
+        if first is not _END:
+            yield cast(Row, first)
+            yield from rows
+
+    def copy(
+        self, statement: Query, params: Params | None = None, *, writer: Writer | None = None
+    ) -> _GeneratorContextManager[Copy, None, None]:
+        scope = _current.get()
+        if _is_template(statement):
+            if scope is None:
+                return super().copy(statement, params, writer=writer)
+            statement = _template_copy_text(self, statement, params)
+        statement, _ = _sql_text(self, statement, scope)
+        return super().copy(statement, params, writer=writer)
+
+    def _convert_query(self, query: Query, params: Params | None = None) -> PostgresQuery:
+        return _convert_hook(self, super()._convert_query(query, params))
+
+
+class AsyncAuditCursorMixin(AsyncCursor[Row]):
+    """The async form of `AuditCursorMixin`."""
+
+    __slots__ = ()
+
+    async def execute(
+        self,
+        query: Query,
+        params: Params | None = None,
+        *,
+        prepare: bool | None = None,
+        binary: bool | None = None,
+    ) -> Self:
+        scope = _current.get()
+        run = cast(Any, super().execute)
+        if _is_template(query):
+            with _template_call(self, scope):
+                await run(query, params, prepare=False if scope else prepare, binary=binary)
+            return self
+        text, may_prepare = _sql_text(self, query, scope)
+        await run(text, params, prepare=prepare if may_prepare else False, binary=binary)
+        return self
+
+    async def executemany(
+        self, query: Query, params_seq: Iterable[Params], *, returning: bool = False
+    ) -> None:
+        scope = _current.get()
+        if _is_template(query):
+            with _template_call(self, scope):
+                return await super().executemany(query, params_seq, returning=returning)
+        text, may_prepare = _sql_text(self, query, scope)
+        if may_prepare:
+            return await super().executemany(text, params_seq, returning=returning)
+        with _no_prepare(self.connection):
+            return await super().executemany(text, params_seq, returning=returning)
+
+    def stream(
+        self,
+        query: Query,
+        params: Params | None = None,
+        *,
+        binary: bool | None = None,
+        size: int = 1,
+    ) -> AsyncIterator[Row]:
+        scope = _current.get()
+        if _is_template(query):
+            if scope is None:
+                return super().stream(query, params, binary=binary, size=size)
+            _require_hook(scope)
+            return self._stream_template(query, params, scope, binary, size)
+        text, _ = _sql_text(self, query, scope)
+        return super().stream(text, params, binary=binary, size=size)
+
+    async def _stream_template(
+        self, query: Query, params: Params | None, scope: Scope, binary: bool | None, size: int
+    ) -> AsyncIterator[Row]:
+        rows = super().stream(query, params, binary=binary, size=size)
+        with _template_call(self, scope):
+            first = await anext(rows, _END)
+        if first is not _END:
+            yield cast(Row, first)
+            async for row in rows:
+                yield row
+
+    def copy(
+        self, statement: Query, params: Params | None = None, *, writer: AsyncWriter | None = None
+    ) -> _AsyncGeneratorContextManager[AsyncCopy, None]:
+        scope = _current.get()
+        if _is_template(statement):
+            if scope is None:
+                return super().copy(statement, params, writer=writer)
+            statement = _template_copy_text(self, statement, params)
+        statement, _ = _sql_text(self, statement, scope)
+        return super().copy(statement, params, writer=writer)
+
+    def _convert_query(self, query: Query, params: Params | None = None) -> PostgresQuery:
+        return _convert_hook(self, super()._convert_query(query, params))
+
+
+_END: Any = object()
+
+CursorT = TypeVar("CursorT", bound=Cursor[Any] | AsyncCursor[Any])
+
+
+@functools.cache
+def _audited(base: type[AnyCursor]) -> type[AnyCursor]:
+    if issubclass(base, AuditCursorMixin | AsyncAuditCursorMixin):
+        return base
+    if issubclass(base, ServerCursor | AsyncServerCursor):
+        raise TypeError(f"{base.__name__}: server-side cursors are not tagged (see the docs)")
+    if issubclass(base, Cursor):
+        mixin: type[AnyCursor] = AuditCursorMixin
+    elif issubclass(base, AsyncCursor):
+        mixin = AsyncAuditCursorMixin
+    else:
+        raise TypeError(f"{base.__name__} is not a psycopg Cursor or AsyncCursor class")
+    if base in (Cursor, AsyncCursor):
+        return mixin
+    return type(f"Audit{base.__name__}", (mixin, base), {"__slots__": ()})
+
+
+def audited_cursor_class(base: type[CursorT]) -> type[CursorT]:
+    """The audited subclass of `base` (`Cursor`, `ClientCursor`, `RawCursor`, their async forms
+    or a user's subclass), created once per class; an audited class is returned as it is."""
+    return cast(type[CursorT], _audited(cast(Any, base)))
+
+
+# --- Connections ------------------------------------------------------------------------------
+
+
+class AuditConnection(Connection[Row]):
+    """A `Connection` whose cursors are audited, including any `cursor_factory` set later."""
+
+    @property
+    def cursor_factory(self) -> type[Cursor[Row]]:
+        return self._audit_cursor_factory
+
+    @cursor_factory.setter
+    def cursor_factory(self, factory: type[Cursor[Row]]) -> None:
+        self._audit_cursor_factory = audited_cursor_class(factory)
+
+
+class AsyncAuditConnection(AsyncConnection[Row]):
+    """An `AsyncConnection` whose cursors are audited, including any `cursor_factory` set later."""
+
+    @property
+    def cursor_factory(self) -> type[AsyncCursor[Row]]:
+        return self._audit_cursor_factory
+
+    @cursor_factory.setter
+    def cursor_factory(self, factory: type[AsyncCursor[Row]]) -> None:
+        self._audit_cursor_factory = audited_cursor_class(factory)
+
+
+ConnT = TypeVar("ConnT", bound=Connection[Any] | AsyncConnection[Any])
+
+
+def instrument(conn: ConnT) -> ConnT:
+    """Audit the cursors of an existing connection and return it; idempotent. It works as the
+    `configure` callback of a `ConnectionPool`. An `AsyncConnectionPool` awaits its callback:
+    use `connection_class=AsyncAuditConnection` there. A `cursor_factory` set on `conn` later
+    is not audited; `AuditConnection` audits those too."""
+    if isinstance(conn, Connection | AsyncConnection):
+        conn.cursor_factory = audited_cursor_class(conn.cursor_factory)
+        return conn
+    raise TypeError(f"{type(conn).__name__} is not a psycopg Connection or AsyncConnection")
