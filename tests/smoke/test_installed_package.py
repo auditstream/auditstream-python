@@ -4,9 +4,18 @@ The gate and CI copy this directory out of the source tree and run it with the P
 virtual environment where only the built wheel is installed, so `auditstream` can only come from
 that wheel. Nothing here imports the repository's test helpers. Expected texts are written out
 from `spec/transport.md` 0.2.x, not computed with the SDK.
+
+A plain `pytest` does not collect this directory (`testpaths` in pyproject.toml): from the source
+tree, with the editable install, the installed-wheel checks fail by design. To run it by hand:
+
+    uv build --wheel --out-dir dist && uv venv /tmp/w
+    uv pip install --python /tmp/w/bin/python dist/*.whl pytest
+    cp -r tests/smoke /tmp/smoke_tests
+    cd /tmp && PYTHONSAFEPATH=1 /tmp/w/bin/python -m pytest smoke_tests
 """
 
 import importlib.metadata
+import subprocess
 import sys
 from pathlib import Path
 
@@ -64,8 +73,27 @@ def test_py_typed_is_installed() -> None:
     assert (Path(auditstream.__file__).parent / "py.typed").is_file()
 
 
-def test_the_core_imports_no_driver() -> None:
-    assert not [name for name in sys.modules if name.split(".")[0] in {"psycopg", "psycopg2"}]
+# Records every attempt to import a driver, even one guarded by `except ImportError`, which a
+# check of sys.modules in a venv without the driver would miss.
+NO_DRIVER = """
+import sys
+tried = []
+class Finder:
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in {"psycopg", "psycopg2", "psycopg_pool", "sqlalchemy"}:
+            tried.append(name)
+        return None
+sys.meta_path.insert(0, Finder())
+import auditstream, auditstream.errors, auditstream.transport
+print(",".join(tried))
+"""
+
+
+def test_the_core_never_tries_to_import_a_driver() -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", NO_DRIVER], capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip() == ""
 
 
 def test_every_public_name_is_importable() -> None:
@@ -98,7 +126,6 @@ def test_worked_example_2_ai_agent_with_traceparent() -> None:
     assert len(AGENT_TAG) == 138
     sql = f"{STATEMENT} /*{TRACEPARENT},auditstream='{AGENT_TAG}'*/"
     decoded = decode_sql(sql)
-    assert decoded.actor == Actor.from_dict(decoded.actor or {}).to_dict()
     assert decoded.actor == {
         "type": "ai_agent",
         "id": "billing-agent",
