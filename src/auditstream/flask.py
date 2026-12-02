@@ -29,7 +29,6 @@ from typing import TYPE_CHECKING, Any, Final, TypeVar, final
 from flask import Blueprint, Flask, Request, current_app, request, request_started
 from flask.globals import request_ctx
 from werkzeug.exceptions import Unauthorized
-from werkzeug.routing import RequestRedirect
 
 from auditstream._model import Actor, Context, Scope
 from auditstream._scope import _current
@@ -223,11 +222,11 @@ class Auditstream:
 
 
 def _is_exempt(app: Flask, settings: _Settings) -> bool:
-    if isinstance(request.routing_exception, RequestRedirect):
-        return True  # a missing trailing slash: the redirect runs no view
+    if request.routing_exception is not None:
+        return True  # no view runs: the redirect, 404 or 405 is answered as it is
     endpoint = request.endpoint
     if endpoint is None:
-        return False  # 404 and 405 are answered 401 too: the hook runs before routing errors
+        return False
     rule = request.url_rule
     if request.method == "OPTIONS" and getattr(rule, "provide_automatic_options", False):
         return True  # Flask answers it without the view; CORS preflights carry no credentials

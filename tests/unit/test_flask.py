@@ -123,9 +123,9 @@ def test_required_denies_a_request_without_an_actor_before_the_view() -> None:
     assert client.get("/write", headers=as_("alice")).data == b"written"
     assert client.get("/health").json == {"id": None}
     assert client.get("/health", headers=as_("bob")).json == {"id": "bob"}
-    # Unknown URLs are denied too (401, not 404): the hook runs before Flask raises the
-    # routing error. A choice of this SDK, to state in docs/flask.md.
-    assert client.get("/nowhere").status_code == 401
+    # Routing errors run no view: they are answered as they are.
+    assert client.get("/nowhere").status_code == 404
+    assert client.delete("/write").status_code == 405
 
 
 def test_static_files_are_exempt(tmp_path: Any) -> None:
@@ -167,6 +167,7 @@ def test_the_401_can_be_rendered_by_the_application(handled: Any) -> None:
 
 def test_a_handler_registered_before_init_app_is_kept() -> None:
     app = Flask(__name__)
+    app.add_url_rule("/", "home", lambda: "home")
     app.register_error_handler(ActorRequiredError, lambda error: ("mine", 403))
     Auditstream(app, actor=header_actor, required=True)
     assert app.test_client().get("/").data == b"mine"
