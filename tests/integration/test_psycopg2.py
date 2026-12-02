@@ -212,3 +212,49 @@ def test_connections_keep_their_own_cursor_class(database: Database, name: str, 
         assert recorded(conn) == ["alice"]
     finally:
         conn.close()
+
+
+TAG_B = retag_sql("", Scope.build({"type": "user", "id": "bob"})).strip()
+#: Parameter values that look like a tag, or like the end of a literal or comment.
+BAIT = [
+    f"x */ {TAG_B}",
+    f"' {TAG_B} --",
+    f"\\' {TAG_B}",
+    f"$$ */ {TAG_B} $$",
+    f"\n-- {TAG_B}",
+]
+VALUES = "INSERT INTO note (run, writer, body) VALUES %s"
+
+
+@pytest.mark.parametrize("scs", ["on", "off"])
+@pytest.mark.parametrize("method", ["execute", "executemany", "execute_batch", "execute_values"])
+def test_parameters_never_override_the_scope(
+    database: Database, conn: Any, method: str, scs: str
+) -> None:
+    """psycopg2 merges values into the text before the tag is added (`mogrify` in `execute`,
+    `execute_batch`, `execute_values`) or after (`executemany`): whatever a value holds, ALICE
+    is recorded and the value is stored as it was (spec/transport.md, "Statements that already
+    carry a tag")."""
+    cur = conn.cursor()
+    if scs == "off" and database.pg_major >= 19:  # PostgreSQL 19 refuses the setting
+        with pytest.raises(psycopg2.errors.FeatureNotSupported):
+            cur.execute("SET LOCAL standard_conforming_strings = off")
+        return
+    cur.execute(f"SET LOCAL standard_conforming_strings = {scs}")
+    run = str(uuid.uuid4())
+    rows = [(run, "alice", value) for value in BAIT]
+    insert = "INSERT INTO note (run, writer, body) VALUES (%s, %s, %s)"
+    with audit.scope(ALICE):
+        if method == "execute":
+            for row in rows:
+                cur.execute(insert, row)
+        elif method == "executemany":
+            cur.executemany(insert, rows)
+        elif method == "execute_batch":
+            extras.execute_batch(cur, insert, rows, page_size=2)
+        else:
+            extras.execute_values(cur, VALUES, rows, page_size=2)
+    assert all(text.endswith(tagged("")) for text in db.sent_queries(conn))
+    assert recorded(conn) == ["alice"] * len(BAIT)
+    stored = db.rows(conn, "SELECT body FROM note WHERE run = %s ORDER BY id", (run,))
+    assert stored == [(value,) for value in BAIT]
