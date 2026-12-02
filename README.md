@@ -15,9 +15,17 @@ transaction mode.
 
 ## Quick start
 
-1. Install the [`auditstream` CLI](https://auditstream.dev/docs/getting-started/), generate the
-   capture migration with `auditstream init --table public.invoice`, and apply it on a direct
-   (not pooled) PostgreSQL connection with your migration tool or `psql`.
+1. Install the [`auditstream` CLI](https://auditstream.dev/docs/getting-started/) and generate
+   the capture migration. It connects with `--database-url` (or `DATABASE_URL`) as a role that
+   can install it; `--app-role` names the role your application connects as, which may then read
+   the history. Apply the file it writes in `migrations/` on a direct (not pooled) PostgreSQL
+   connection, with your migration tool or `psql`.
+
+   ```sh
+   auditstream --database-url "$ADMIN_DATABASE_URL" init --migrations sql \
+     --table public.invoice --app-role app_user
+   ```
+
 2. Install the SDK with the extra of your driver. The core has no dependencies.
 
    ```sh
@@ -30,6 +38,7 @@ transaction mode.
    from auditstream import audit
    from auditstream.psycopg import AuditConnection
 
+   dsn = "postgresql://app_user@localhost/app"
    with AuditConnection.connect(dsn) as conn:
        with audit.scope({"type": "user", "id": "usr_42"}):
            conn.execute("UPDATE invoice SET status = %s WHERE id = %s", ("paid", 1))

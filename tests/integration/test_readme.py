@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ast
+import re
 from pathlib import Path
+from typing import Any
 
 from auditstream import audit
 from auditstream.psycopg import AuditConnection
@@ -21,6 +24,27 @@ PREPARED_TAGS = (
 )
 
 
+def quick_start_calls() -> dict[str, Any]:
+    """The literal arguments of `audit.scope(...)` and `conn.execute(...)` in the README's
+    quick start snippet, so the test below runs exactly what the README shows."""
+    text = README.read_text(encoding="utf-8")
+    section = text.split("## Quick start", 1)[1].split("\n## ", 1)[0]
+    block = re.search(r"```python\n(.*?)```", section, re.S)
+    assert block is not None, "no python block in the quick start"
+    tree = ast.parse("\n".join(line.removeprefix("   ") for line in block[1].splitlines()))
+    calls: dict[str, Any] = {}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"scope", "execute"}
+        ):
+            assert node.func.attr not in calls, f"two {node.func.attr} calls"
+            calls[node.func.attr] = tuple(ast.literal_eval(a) for a in node.args)
+    assert set(calls) == {"scope", "execute"}
+    return calls
+
+
 def test_readme_shows_what_is_sent_and_recorded() -> None:
     text = README.read_text(encoding="utf-8")
     assert SENT in text
@@ -28,14 +52,15 @@ def test_readme_shows_what_is_sent_and_recorded() -> None:
 
 
 def test_quick_start(database: Database) -> None:
-    # As in the README, with prepare_threshold=0 to show that the statement is still not
+    # The README's snippet, with prepare_threshold=0 to show that the statement is still not
     # prepared, and in a transaction rolled back at the end, so no other test sees the row.
     with AuditConnection.connect(database.dsn, prepare_threshold=0) as conn:
         try:
             conn.execute("DELETE FROM invoice WHERE id = 1", prepare=False)
             conn.execute("INSERT INTO invoice VALUES (1, 'open', 100, 's1')", prepare=False)
-            with audit.scope({"type": "user", "id": "usr_42"}):
-                conn.execute("UPDATE invoice SET status = %s WHERE id = %s", ("paid", 1))
+            calls = quick_start_calls()
+            with audit.scope(*calls["scope"]):
+                conn.execute(*calls["execute"])
             assert db.sent_queries(conn)[-1] == SENT
             row = conn.execute(
                 "SELECT actor::text, actor_source FROM auditstream.changes"
