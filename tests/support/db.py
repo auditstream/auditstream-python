@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -179,20 +180,23 @@ def actor_json(actor: dict[str, Any]) -> str:
     return json.dumps(actor, separators=(",", ":"))
 
 
-def misattributed(conn: psycopg.Connection[Any], run: str, expected: int) -> list[str]:
+def misattributed(
+    conn: psycopg.Connection[Any], run: str, expected: int, actor_of: Callable[[str], Any]
+) -> list[str]:
     """What is wrong with the `note` rows of `run` (DESIGN 7), as messages; empty when right.
 
-    Every change must carry the actor its statement wrote as `writer`: `writer` NULL means no
-    scope, so the actor must be NULL too, and any other actor, or a NULL actor where one was
-    expected, is wrong. The number of changes must be `expected`.
+    Every change must carry the whole actor `actor_of(writer)` of the `writer` its statement
+    wrote: `writer` NULL means no scope, so the actor must be NULL too, and any other actor, or
+    a NULL actor where one was expected, is wrong. The number of changes must be `expected`.
     """
     rows = conn.execute(
-        "SELECT after->>'writer', actor->>'id', actor_source FROM auditstream.changes"
+        "SELECT after->>'writer', actor, actor_source FROM auditstream.changes"
         " WHERE table_name = 'note' AND after->>'run' = %s ORDER BY id",
         (run,),
     ).fetchall()
     problems = [] if len(rows) == expected else [f"{len(rows)} rows for {run}, not {expected}"]
     for writer, actor, source in rows:
-        if actor != writer or source != (None if writer is None else "comment"):
+        want = None if writer is None else actor_of(writer)
+        if actor != want or source != (None if writer is None else "comment"):
             problems.append(f"writer {writer!r} recorded as {actor!r} ({source})")
     return problems
