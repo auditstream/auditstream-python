@@ -17,7 +17,10 @@ __all__ = ["AUDITSTREAM_KEY", "Pair", "Tag", "find_tag", "parse_pairs", "read_pa
 
 AUDITSTREAM_KEY: Final = "auditstream"
 
-_KEY = re.compile(r"[A-Za-z0-9_.%!~*()-]+")
+# `*`, not `+`: the raw key is never empty (checked before), but in escaped mode the engine
+# checks it only for a forbidden character once every `\\'` is removed, so a key made only of
+# `\\'` is a key (`v_key_check` of the engine's reader).
+_KEY_CHARS = re.compile(r"[A-Za-z0-9_.%!~*()-]*")
 _ESCAPED_QUOTE = "\\'"
 
 
@@ -74,7 +77,7 @@ def parse_pairs(body: str, escaped: bool) -> list[Pair] | None:
             return None
         key = body[position:equals]
         checked = key.replace(_ESCAPED_QUOTE, "") if escaped else key
-        if not _KEY.fullmatch(checked):
+        if not _KEY_CHARS.fullmatch(checked):
             return None
         value_start = equals + 2
         value_end = _value_end(body, value_start, escaped and key != AUDITSTREAM_KEY)

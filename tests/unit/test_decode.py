@@ -151,6 +151,8 @@ def test_shared_comment_and_escaped_values() -> None:
         f"route='a,b',auditstream='{USR_42}'",
         f"route='O\\'Reilly',auditstream='{USR_42}'",
         f"route='x,auditstream=',auditstream='{USR_42}'",
+        f"\\'='x',auditstream='{USR_42}'",
+        f"\\'\\'='x\\'y',auditstream='{USR_42}'",
     ):
         assert decode_sql(f"SELECT 1 /*{body}*/") == FOUND, body
 

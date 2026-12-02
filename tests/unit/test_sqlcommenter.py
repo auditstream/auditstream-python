@@ -118,6 +118,14 @@ def test_escaped_quote_in_a_key() -> None:
     assert parse_pairs("O\\'Reilly='1'", escaped=False) is None
 
 
+def test_key_of_escaped_quotes_only() -> None:
+    # The engine checks the key for a forbidden character once `\\'` is removed; a key made only
+    # of `\\'` has none, so it is a key (triggers/mod.rs, `v_key_check`).
+    assert keys(parse_pairs("\\'='x',a='1'", escaped=True)) == [("\\'", "x"), ("a", "1")]
+    assert keys(parse_pairs("\\'\\'='x\\'y'", escaped=True)) == [("\\'\\'", "x\\'y")]
+    assert parse_pairs("\\'='x'", escaped=False) is None
+
+
 def test_auditstream_value_takes_no_escape() -> None:
     # The `auditstream` value ends at the first quote even in escaped mode.
     assert keys(parse_pairs("auditstream='a\\',b='2'", escaped=True)) == [
@@ -170,6 +178,8 @@ def test_read_pairs_keeps_the_strict_result_when_escaped_fails() -> None:
         (f"auditstream='abc',{TRACEPARENT}", Tag("found", "abc")),
         ("route='a,b',auditstream='abc'", Tag("found", "abc")),
         ("route='O\\'Reilly',auditstream='abc'", Tag("found", "abc")),
+        ("\\'='x',auditstream='abc'", Tag("found", "abc")),
+        ("\\'\\'='x\\'y',auditstream='abc'", Tag("found", "abc")),
         ("auditstream='abc',auditstream='abc'", Tag("invalid")),
         ("auditstream='a',x='1',auditstream='b'", Tag("invalid")),
         ("route='O\\'Reilly',auditstream='a',auditstream='b'", Tag("invalid")),

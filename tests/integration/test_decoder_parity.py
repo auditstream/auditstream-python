@@ -64,6 +64,8 @@ CASES = {
     "escaped-value": f"{INSERT} /*route='O\\'Reilly',auditstream='{USR_42}'*/",
     "strict-before-escaped": f"{INSERT} /*route='a\\',auditstream='{USR_42}'*/",
     "escaped-duplicate": f"{INSERT} /*r='O\\'R',auditstream='{USR_42}',auditstream='{KEY_9}'*/",
+    "escaped-quote-key": f"{INSERT} /*\\'='x',auditstream='{USR_42}'*/",
+    "escaped-quotes-key": f"{INSERT} /*\\'\\'='x\\'y',auditstream='{USR_42}'*/",
     "escaped-backslashes": f"{INSERT} /*r='a\\\\\\'b',auditstream='{USR_42}'*/",
     # The value.
     "unused-bits": f"{INSERT} /*auditstream='{USR_42[:-1]}1'*/",
