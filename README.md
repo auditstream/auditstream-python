@@ -113,6 +113,19 @@ inside a scope they raise `UnsupportedQueryError`. Not tagged: named cursors
 `cursor_factory` set on it later, or passed to `conn.cursor()`, is not audited. Prefer
 `connect()` or `AuditConnection`, which audit those too.
 
+## SQLAlchemy
+
+```python
+from auditstream.sqlalchemy import instrument_engine
+
+engine = instrument_engine(create_engine("postgresql+psycopg://app_user@localhost/app"))
+```
+
+Synchronous engines on psycopg 3 or psycopg2 (`pip install "auditstream[sqlalchemy]"`): ORM
+flushes, Core, savepoints and bulk operations carry the actor of the scope active when they run,
+so flush or commit inside the scope. See [docs/sqlalchemy.md](docs/sqlalchemy.md) and the
+runnable [example](examples/sqlalchemy/).
+
 ## License
 
 [MIT](LICENSE)
