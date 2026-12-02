@@ -38,6 +38,7 @@ Specification = "https://github.com/auditstream/auditstream/tree/main/spec"
 [dependency-groups]
 dev = [
   "asgiref>=3.8",
+  "flask-migrate>=4.0",
   "flask-sqlalchemy>=3.1",
   # gevent has no wheel for 3.15 yet: there its gunicorn test fails (an allowed-to-fail leg).
   "gevent>=24.10; python_version < '3.15'",
