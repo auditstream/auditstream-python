@@ -13,8 +13,10 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from auditstream.transport import MAX_ENCODED_CHARS, Decoded, decode_sql, is_tagged
+from auditstream.transport import Decoded, decode_sql, is_tagged
 
+#: `ceil(512 * 4 / 3)`, the longest value of the `auditstream` key ("Size limits").
+MAX_ENCODED_CHARS = 683
 USR_42 = "eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0"
 ACTOR = {"type": "user", "id": "usr_42"}
 FOUND = Decoded(ACTOR, None, "comment")

@@ -17,13 +17,16 @@ from auditstream._lexer import TAIL_WINDOW
 from auditstream._model import ACTOR_TYPES, MAX_PAYLOAD_BYTES, Actor, Context, Scope
 from auditstream._sqlcommenter import find_tag
 
-__all__ = ["MAX_ENCODED_CHARS", "Decoded", "DecodedJSON", "decode_sql", "encode", "is_tagged"]
+__all__ = ["Decoded", "DecodedJSON", "decode_sql", "encode", "is_tagged"]
 
-#: The longest unpadded base64url value of the `auditstream` key: `ceil(512 * 4 / 3)`.
-MAX_ENCODED_CHARS = 683
+# The longest unpadded base64url value of the `auditstream` key: `ceil(512 * 4 / 3)`.
+_MAX_ENCODED_CHARS = 683
 
 #: A JSON value as `decode_sql` returns it. Numbers with a fraction or an exponent are
-#: `Decimal`, so they keep the exact value that PostgreSQL's `jsonb` keeps.
+#: `Decimal`, so they keep the exact value that PostgreSQL's `jsonb` keeps (`1.50`, `1e400`):
+#: a `float` would round them or overflow to `inf`, and `decode_sql` must report what the
+#: reader records. It is `JSONValue` (DESIGN 1.6) plus `Decimal`, public so callers can
+#: annotate what they read; a deliberate deviation recorded in PROGRESS.md.
 DecodedJSON: TypeAlias = (
     "str | int | Decimal | bool | list[DecodedJSON] | dict[str, DecodedJSON] | None"
 )
@@ -143,7 +146,7 @@ def _valid_principal(value: object, nested: bool) -> bool:
 def _payload_bytes(raw: str) -> bytes | None:
     """The bytes of a raw `auditstream` value: 1 to 683 base64url characters, a length that
     is not 1 modulo 4, at most 512 bytes once decoded."""
-    if not 1 <= len(raw) <= MAX_ENCODED_CHARS or len(raw) % 4 == 1:
+    if not 1 <= len(raw) <= _MAX_ENCODED_CHARS or len(raw) % 4 == 1:
         return None
     if not _BASE64URL.fullmatch(raw):
         return None
