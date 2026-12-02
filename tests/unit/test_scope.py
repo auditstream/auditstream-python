@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import sys
 from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -150,6 +151,23 @@ def test_decorator_on_an_async_function_lasts_across_awaits_and_tasks_are_isolat
 
     assert asyncio.run(main()) == [["alice"] * 5, ["bob"] * 5, ["alice"] * 5]
     assert audit.current() is None
+
+
+async def _plain() -> str | None:
+    await asyncio.sleep(0)
+    return actor_id()
+
+
+# Python 3.11 has no inspect.markcoroutinefunction; the plain async def case runs everywhere.
+@pytest.mark.parametrize("marked", [False] + ([True] if sys.version_info >= (3, 12) else []))
+def test_decorator_on_a_function_detected_as_coroutine_function(marked: bool) -> None:
+    def sync_returning_a_coroutine() -> Any:
+        return _plain()
+
+    fn: Any = _plain
+    if marked:
+        fn = inspect.markcoroutinefunction(sync_returning_a_coroutine)  # type: ignore[attr-defined, unused-ignore]
+    assert asyncio.run(audit.scope(ALICE)(fn)()) == "alice"
 
 
 # Rules 3 and 4: one token per manager, exit in reverse order.
