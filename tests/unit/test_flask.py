@@ -289,3 +289,20 @@ def test_the_hook_runs_after_those_registered_before_it() -> None:
     Auditstream(app, actor=lambda req: {"type": "user", "id": req.environ["user"]})
     app.add_url_rule("/me", "me", lambda: {"id": current_id()})
     assert app.test_client().get("/me").json == {"id": "carol"}
+
+
+def test_a_request_context_pushed_inside_a_view_keeps_the_actor_of_the_request() -> None:
+    """A context pushed by hand inside a request (to build a URL or render a mail, say) runs
+    the hooks for its own actor; once it is popped, the request writes as its own actor again."""
+    app, _ = make_app()
+
+    @app.get("/nested")
+    def nested() -> dict[str, Any]:
+        before = current_id()
+        with app.test_request_context("/me", headers=as_("mallory")):
+            app.preprocess_request()
+            inside = current_id()
+        return {"ids": [before, inside, current_id()]}
+
+    got = app.test_client().get("/nested", headers=as_("alice"))
+    assert got.json == {"ids": ["alice", "mallory", "alice"]}

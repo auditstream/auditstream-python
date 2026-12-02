@@ -25,7 +25,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, TypeVar, final
 
-from flask import Flask, Request, current_app, g, request
+from flask import Flask, Request, current_app, request
 from werkzeug.exceptions import Unauthorized
 
 from auditstream._model import Actor, Context, Scope
@@ -47,9 +47,10 @@ F = TypeVar("F", bound=Callable[..., Any])
 _EXTENSION: Final = "auditstream"
 _TOKEN: Final = "_auditstream_token"
 
-# True inside the context the middleware made for a request.
-_isolated: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "auditstream_flask_isolated", default=False
+# True in the context the middleware made for a request until the hook of that request runs:
+# a request context pushed by hand later in the same context (inside a view, say) sees False.
+_middleware_request: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "auditstream_flask_middleware_request", default=False
 )
 
 
@@ -111,7 +112,7 @@ class _Middleware:
     def _start(self, environ: WSGIEnvironment, start_response: StartResponse) -> Iterable[bytes]:
         # A scope left in the worker's base context must not reach the request.
         _current.set(None)
-        _isolated.set(True)
+        _middleware_request.set(True)
         return self.wsgi_app(environ, start_response)
 
 
@@ -197,6 +198,8 @@ def _is_exempt(app: Flask, settings: _Settings) -> bool:
 
 
 def _open_scope() -> None:
+    by_middleware = _middleware_request.get()
+    _middleware_request.set(False)
     settings: _Settings = current_app.extensions[_EXTENSION]
     actor = settings.actor(request)
     if actor is None:
@@ -206,15 +209,17 @@ def _open_scope() -> None:
     context = settings.context(request) if settings.context is not None else None
     scope = Scope.build(actor, context)
     token = _current.set(scope)
-    if not _isolated.get():
-        # No middleware around this request (a test_request_context pushed by hand): the
-        # scope would outlive it in the caller's context, so teardown resets it.
-        g.setdefault(_TOKEN, token)
+    if not by_middleware:
+        # Not the request the middleware started (a request context pushed by hand, also
+        # inside a view): the scope would outlive it in the caller's context, so its teardown
+        # resets it. The token goes on the request object, which nested contexts never share.
+        setattr(request, _TOKEN, token)
 
 
 def _close_manual_scope(_error: BaseException | None) -> None:
-    token: contextvars.Token[Scope | None] | None = g.pop(_TOKEN, None)
+    token: contextvars.Token[Scope | None] | None = getattr(request, _TOKEN, None)
     if token is not None:
+        delattr(request, _TOKEN)
         _current.reset(token)
 
 
