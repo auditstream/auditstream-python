@@ -1,5 +1,5 @@
-"""Concurrency under load with psycopg 3 (DESIGN 3.4 and 7): no statement is recorded with
-another caller's actor, and a statement sent with no scope is recorded with none.
+"""Concurrency under load with psycopg 3 and psycopg2 (DESIGN 3.4 and 7): no statement is
+recorded with another caller's actor, and a statement sent with no scope is recorded with none.
 
 Each statement writes, in the same row, the actor ID it expects (`writer`, NULL without a
 scope); `db.misattributed` then checks every change of the test's `run` (DESIGN 7). The
@@ -20,12 +20,15 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import pytest
+from psycopg2 import extras
 from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
 from auditstream import audit
 from auditstream.psycopg import AsyncAuditConnection, AuditConnection, _guards
-from tests.support import db
+from tests.support import db, drivers
 from tests.support.db import Database
+from tests.support.drivers import DRIVERS
 
 INSERT = "INSERT INTO note (run, writer, body) VALUES (%s, %s, 'x')"
 SLOW_INSERT = "INSERT INTO note (run, writer, body) SELECT %s, %s, 'x' FROM pg_sleep(%s)"
@@ -70,13 +73,12 @@ def assert_attributed(run: str, expected: int) -> None:
         assert db.misattributed(conn, run, expected, full_actor) == []
 
 
-def test_threads_share_a_pool(database: Database) -> None:
+@pytest.mark.parametrize("driver", DRIVERS)
+def test_threads_share_a_pool(database: Database, driver: str) -> None:
     """64 threads, 25 statements each, on a pool of 4, with random `pg_sleep`. The scope is entered
     before the checkout or after it: either way the actor is the one read at `execute`."""
     run = str(uuid.uuid4())
-    pool = ConnectionPool(
-        database.dsn, min_size=4, max_size=4, connection_class=AuditConnection, open=False
-    )
+    pool = drivers.pool(driver, database.dsn, 4)
 
     def work(worker: int) -> None:
         actor = actor_of(worker)
@@ -86,10 +88,10 @@ def test_threads_share_a_pool(database: Database) -> None:
             params = (run, writer, rng.uniform(0, 0.004))
             if statement % 2:
                 with scope_of(actor), pool.connection() as conn:
-                    conn.execute(SLOW_INSERT, params)
+                    drivers.run(conn, SLOW_INSERT, params)
             else:
                 with pool.connection() as conn, scope_of(actor):
-                    conn.execute(SLOW_INSERT, params)
+                    drivers.run(conn, SLOW_INSERT, params)
 
     with pool:
         in_threads(THREADS, work)
@@ -154,6 +156,30 @@ def test_pipeline_transactions_from_threads(database: Database) -> None:
     assert_attributed(run, 32 * 5 * 3)
 
 
+def test_psycopg2_batched_transactions_from_threads(database: Database) -> None:
+    """GHSA-8x7w-74gw-268h with psycopg2: 32 threads send transactions of `execute_batch` and
+    `execute_values` pages on a shared pool of 4. Each call is tagged with its own caller's
+    scope, a nested scope included."""
+    run = str(uuid.uuid4())
+
+    def work(worker: int) -> None:
+        actor = actor_of(worker)
+        writer = actor and actor["id"]
+        nested = f"job-{worker}"
+        for _ in range(5):
+            with pool.connection() as conn, scope_of(actor):
+                cur = conn.cursor()
+                extras.execute_batch(cur, INSERT, [(run, writer)] * 3, page_size=2)
+                with audit.scope({"type": "service", "id": nested}):
+                    values = "INSERT INTO note (run, writer) VALUES %s"
+                    extras.execute_values(cur, values, [(run, nested)] * 3, page_size=2)
+                cur.execute(SLOW_INSERT, (run, writer, 0.001))
+
+    with drivers.Psycopg2Pool(database.dsn, 4) as pool:
+        in_threads(32, work)
+    assert_attributed(run, 32 * 5 * 7)
+
+
 #: (holder, waiter) of the pool-of-1 handovers.
 HANDOVERS = [
     (actor_of(1), actor_of(0)),  # scoped holder, unscoped waiter
@@ -169,18 +195,12 @@ def wait_until(condition: Callable[[], bool]) -> None:
         time.sleep(0.005)
 
 
-def test_pool_of_one_hands_the_connection_to_a_waiter(database: Database) -> None:
+@pytest.mark.parametrize("driver", DRIVERS)
+def test_pool_of_one_hands_the_connection_to_a_waiter(database: Database, driver: str) -> None:
     """GHSA-48fr-5748-rm6m: the holder writes and releases to a waiter that queued meanwhile;
     each records its own scope, and the unscoped one records none."""
     run = str(uuid.uuid4())
-    pool = ConnectionPool(
-        database.dsn,
-        min_size=1,
-        max_size=1,
-        connection_class=AuditConnection,
-        kwargs={"prepare_threshold": 0},
-        open=False,
-    )
+    pool = drivers.pool(driver, database.dsn, 1)
     used: list[object] = []
 
     def handover(holder: dict[str, str] | None, waiter: dict[str, str] | None) -> None:
@@ -191,16 +211,16 @@ def test_pool_of_one_hands_the_connection_to_a_waiter(database: Database) -> Non
                 used.append(conn)
                 held.set()
                 wait_until(lambda: pool.get_stats().get("requests_waiting", 0) >= 1)
-                conn.execute(INSERT, (run, holder and holder["id"]))
+                drivers.run(conn, INSERT, (run, holder and holder["id"]))
                 # DESIGN 3.4: read in the same transaction, which PgBouncer keeps on one server.
-                assert conn.execute(PREPARED_TAGS).fetchone() == (0,)
+                assert db.rows(conn, PREPARED_TAGS) == [(0,)]
 
         def wait(_: int) -> None:
             assert held.wait(10)
             with scope_of(waiter), pool.connection() as conn:
                 used.append(conn)
-                conn.execute(INSERT, (run, waiter and waiter["id"]))
-                assert conn.execute(PREPARED_TAGS).fetchone() == (0,)
+                drivers.run(conn, INSERT, (run, waiter and waiter["id"]))
+                assert db.rows(conn, PREPARED_TAGS) == [(0,)]
 
         in_threads(2, lambda worker: (hold if worker == 0 else wait)(worker))
 
