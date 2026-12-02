@@ -171,3 +171,44 @@ def test_a_pool_hands_out_audited_connections(database: Database) -> None:
         pool.putconn(conn)
     finally:
         pool.closeall()
+
+
+#: psycopg2's connection classes that choose their own cursor class, that class, and the row
+#: it gives for `RETURNING writer`.
+OWN_CURSORS: dict[str, tuple[Any, Any, Any]] = {
+    "dict": (extras.DictConnection, extras.DictCursor, ["alice"]),
+    "real-dict": (extras.RealDictConnection, extras.RealDictCursor, {"writer": "alice"}),
+    "named-tuple": (extras.NamedTupleConnection, extras.NamedTupleCursor, ("alice",)),
+    "logging": (extras.LoggingConnection, extras.LoggingCursor, ("alice",)),
+}
+
+
+@pytest.mark.parametrize("how", ["connect", "instrument"])
+@pytest.mark.parametrize("name", OWN_CURSORS)
+def test_connections_keep_their_own_cursor_class(database: Database, name: str, how: str) -> None:
+    """The cursor class such a connection picks is wrapped, not replaced by a plain cursor."""
+    factory, cursor_class, row = OWN_CURSORS[name]
+    log = io.StringIO()
+    if how == "connect":
+        conn: Any = connect(database.dsn, connection_factory=factory)
+    else:
+        conn = psycopg2.connect(database.dsn, connection_factory=factory)
+    if name == "logging":
+        conn.initialize(log)  # LoggingConnection makes no cursor before this
+    if how == "instrument":
+        assert instrument(instrument(conn)) is conn
+    run = str(uuid.uuid4())
+    try:
+        for cur in (conn.cursor(), conn.cursor("named")):
+            assert isinstance(cur, cursor_class)
+            assert isinstance(cur, AuditCursor)
+        with audit.scope(ALICE):
+            cur = conn.cursor()
+            cur.execute(INSERT + " RETURNING writer", (run, "alice"))
+        assert cur.fetchone() == row
+        if name == "logging":
+            sent = tagged(INSERT % (f"'{run}'", "'alice'") + " RETURNING writer")
+            assert log.getvalue() == sent + "\n"
+        assert recorded(conn) == ["alice"]
+    finally:
+        conn.close()

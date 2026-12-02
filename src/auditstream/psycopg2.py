@@ -179,9 +179,28 @@ def audited_cursor_class(base: type[CursorT]) -> type[CursorT]:
     return cast(type[CursorT], _audited(cast(Any, base)))
 
 
+def _picks_its_cursor(cls: type[extensions.connection], after: type | None = None) -> bool:
+    """Whether a class of `cls`'s MRO (after `after`) overrides `cursor()`: psycopg2's
+    `DictConnection`, `RealDictConnection`, `NamedTupleConnection` and `LoggingConnection` pick
+    their own cursor class there when `cursor_factory` is None."""
+    mro = cls.__mro__
+    classes = mro[mro.index(after) + 1 :] if after is not None else mro
+    return any("cursor" in vars(k) for k in classes if k is not extensions.connection)
+
+
+def _own_cursor_class(conn: extensions.connection, cursor: Any) -> type[extensions.cursor]:
+    """The cursor class `cursor()` (the connection's method, unbound) creates by itself: read
+    from a probe cursor, which an unnamed cursor creates without a word to the server."""
+    probe = cursor(conn)
+    probe.close()
+    return type(probe)
+
+
 class AuditConnection(extensions.connection):
     """A psycopg2 connection (a `connection_factory`) whose cursors are all audited, including
-    those of a `cursor_factory` set later or passed to `cursor()`."""
+    those of a `cursor_factory` set later or passed to `cursor()`. As a base before one of
+    psycopg2's own connection classes (what `connect(connection_factory=...)` builds), the
+    cursor class that class picks is audited too."""
 
     def cursor(
         self,
@@ -191,29 +210,58 @@ class AuditConnection(extensions.connection):
         scrollable: bool | None = None,
     ) -> Any:
         current: Any = self.cursor_factory  # None by default, which the stubs do not say
-        factory = cursor_factory or current or extensions.cursor
-        return super().cursor(name, audited_cursor_class(factory), withhold, scrollable)
+        factory = cursor_factory or current
+        base: Any = super().cursor
+        if factory is None:
+            if _picks_its_cursor(type(self), AuditConnection):
+                factory = _own_cursor_class(self, lambda _: base())  # no factory: its own
+            else:
+                factory = extensions.cursor
+        # As a keyword: psycopg2's connection classes add their default with `setdefault`.
+        return base(
+            name,
+            cursor_factory=audited_cursor_class(factory),
+            withhold=withhold,
+            scrollable=scrollable,
+        )
+
+
+@functools.cache
+def _audited_connection(cls: type[extensions.connection]) -> type[extensions.connection]:
+    if issubclass(cls, AuditConnection):
+        return cls
+    return type(f"Audit{cls.__name__}", (AuditConnection, cls), {})
 
 
 ConnT = TypeVar("ConnT", bound=extensions.connection)
 
 
 def instrument(conn: ConnT) -> ConnT:
-    """Audit the cursors of an existing connection and return it; idempotent. A
-    `cursor_factory` set on `conn` later, or passed to `conn.cursor()`, is not audited;
-    `AuditConnection` audits those too."""
+    """Audit the cursors of an existing connection and return it; idempotent. The cursor class
+    it uses now is wrapped, including the one a connection class such as `RealDictConnection`
+    picks itself (`LoggingConnection`: after `initialize()`). A `cursor_factory` set on `conn`
+    later, or passed to `conn.cursor()`, is not audited; `AuditConnection` audits those too."""
     if not isinstance(conn, extensions.connection):
         raise TypeError(f"{type(conn).__name__} is not a psycopg2 connection")
+    if isinstance(conn, AuditConnection):
+        return conn
     current: Any = conn.cursor_factory
-    factory = current or extensions.cursor
-    conn.cursor_factory = audited_cursor_class(factory)
+    if current is None:
+        if _picks_its_cursor(type(conn)):
+            current = _own_cursor_class(conn, type(conn).cursor)
+        else:
+            current = extensions.cursor
+    conn.cursor_factory = audited_cursor_class(current)
     return conn
 
 
 def connect(*args: Any, **kwargs: Any) -> extensions.connection:
-    """`psycopg2.connect(...)` with `AuditConnection` as the default `connection_factory`;
-    a factory of your own is instrumented instead."""
-    if "connection_factory" not in kwargs:
-        kwargs["connection_factory"] = AuditConnection
+    """`psycopg2.connect(...)` with `AuditConnection` as the `connection_factory`. A connection
+    class of your own is combined with it (`AuditConnection` first), so the cursor class your
+    class picks is audited; any other factory callable is instrumented."""
+    factory = kwargs.get("connection_factory") or AuditConnection
+    if isinstance(factory, type) and issubclass(factory, extensions.connection):
+        factory = _audited_connection(cast(Any, factory))
+    kwargs["connection_factory"] = factory
     conn: extensions.connection = psycopg2.connect(*args, **kwargs)
     return instrument(conn)
