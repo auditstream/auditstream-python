@@ -98,9 +98,9 @@ Install `psycopg2` or `psycopg2-binary` 2.9 or newer yourself; there is no extra
 from psycopg2.pool import ThreadedConnectionPool
 
 import auditstream.psycopg2
-from auditstream.psycopg2 import AuditConnection, instrument
+from auditstream.psycopg2 import AuditConnection
 
-conn = auditstream.psycopg2.connect(dsn)  # or instrument(psycopg2.connect(dsn))
+conn = auditstream.psycopg2.connect(dsn)
 pool = ThreadedConnectionPool(1, 4, dsn, connection_factory=AuditConnection)
 ```
 
@@ -109,6 +109,9 @@ active when they are called; `extras.execute_batch` and `execute_values` too, on
 psycopg2 never prepares statements on the server. Template strings cannot run on psycopg2:
 inside a scope they raise `UnsupportedQueryError`. Not tagged: named cursors
 (`conn.cursor(name=...)`), `copy_to`, and psycopg2's own `BEGIN`/`COMMIT`.
+`instrument(conn)` audits an existing connection's current cursor class only: a
+`cursor_factory` set on it later, or passed to `conn.cursor()`, is not audited. Prefer
+`connect()` or `AuditConnection`, which audit those too.
 
 ## License
 
