@@ -1,0 +1,223 @@
+"""Flask extension (DESIGN 6): one scope per request, for the actor the application resolves.
+
+```python
+from auditstream.flask import Auditstream
+
+ext = Auditstream(app, actor=lambda request: ..., required=True)
+
+@app.get("/health")
+@ext.exempt
+def health(): ...
+```
+
+`init_app` wraps `app.wsgi_app`: each request runs in a fresh copy of the worker's
+`contextvars.Context`, where no scope is active, and so does each step of its response iterable,
+up to `close()`. A `before_request` function, appended after those already registered, resolves
+the actor and opens the scope there, so the scope lasts until the server closes the response,
+for streamed responses too, and never reaches another request. Initialize the extension after
+the authentication extensions whose user the resolver reads.
+"""
+
+from __future__ import annotations
+
+import contextvars
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final, TypeVar, final
+
+from flask import Flask, Request, current_app, g, request
+from werkzeug.exceptions import Unauthorized
+
+from auditstream._model import Actor, Context, Scope
+from auditstream._scope import _current
+from auditstream.errors import InvalidActorError
+
+if TYPE_CHECKING:
+    from _typeshed.wsgi import StartResponse, WSGIApplication, WSGIEnvironment
+
+__all__ = ["ActorRequiredError", "ActorResolver", "Auditstream", "ContextResolver"]
+
+ActorResolver = Callable[[Request], Actor | Mapping[str, object] | None]
+"""Returns the actor of a request, or `None` when it has none."""
+ContextResolver = Callable[[Request], Context | Mapping[str, object] | None]
+"""Returns the context of a request; only called when the request has an actor."""
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+_EXTENSION: Final = "auditstream"
+_TOKEN: Final = "_auditstream_token"
+
+# True inside the context the middleware made for a request.
+_isolated: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "auditstream_flask_isolated", default=False
+)
+
+
+class ActorRequiredError(InvalidActorError):
+    """`required` is set, the view is not exempt, and the resolver returned `None`.
+
+    The view does not run. Flask answers 401 Unauthorized; the application can render it with
+    `errorhandler(ActorRequiredError)` or `errorhandler(401)`.
+    """
+
+    status_code: Final = 401
+
+    def __init__(self, message: str = "an actor is required here and the resolver returned None"):
+        super().__init__(message)
+
+
+@final
+class _ContextIterable:
+    """A WSGI response iterable whose iteration and `close()` run in the request's context."""
+
+    __slots__ = ("_ctx", "_iterator", "_result")
+
+    def __init__(self, ctx: contextvars.Context, result: Iterable[bytes]) -> None:
+        self._ctx = ctx
+        self._result = result
+        self._iterator: Iterator[bytes] | None = None
+
+    def __iter__(self) -> Iterator[bytes]:
+        return self
+
+    def __next__(self) -> bytes:
+        if self._iterator is None:
+            self._iterator = self._ctx.run(iter, self._result)
+        return self._ctx.run(next, self._iterator)
+
+    def close(self) -> None:
+        close = getattr(self._result, "close", None)
+        if close is not None:
+            self._ctx.run(close)
+
+
+@final
+class _Middleware:
+    """Runs each request, and its response iterable, in a fresh copy of the current context."""
+
+    __slots__ = ("wsgi_app",)
+
+    def __init__(self, wsgi_app: WSGIApplication) -> None:
+        self.wsgi_app = wsgi_app
+
+    def __call__(self, environ: WSGIEnvironment, start_response: StartResponse) -> Iterable[bytes]:
+        ctx = contextvars.copy_context()
+        result = ctx.run(self._start, environ, start_response)
+        file_wrapper = environ.get("wsgi.file_wrapper")
+        if isinstance(file_wrapper, type) and isinstance(result, file_wrapper):
+            return result  # the server may send it with sendfile; it runs no application code
+        return _ContextIterable(ctx, result)
+
+    def _start(self, environ: WSGIEnvironment, start_response: StartResponse) -> Iterable[bytes]:
+        # A scope left in the worker's base context must not reach the request.
+        _current.set(None)
+        _isolated.set(True)
+        return self.wsgi_app(environ, start_response)
+
+
+@dataclass(frozen=True, slots=True)
+class _Settings:
+    actor: ActorResolver
+    context: ContextResolver | None
+    required: bool
+    exempt: set[Callable[..., Any]]
+
+
+@final
+class Auditstream:
+    """The Flask extension: `Auditstream(app, actor=...)`, or `Auditstream(actor=...)` and then
+    `init_app(app)` for each application.
+
+    - `actor(request)` returns the request's `Actor` (or its JSON mapping), or `None`. Its
+      exceptions propagate unchanged; an invalid actor raises `InvalidActorError` (a 500).
+    - `context(request)` returns the request's `Context`, or `None` (the default: no request
+      ID, IP or user agent is recorded unless the application provides it).
+    - `required=True` denies a request without an actor on a view that is not exempt with
+      `ActorRequiredError` (401), before the view runs. Static files are exempt.
+    """
+
+    __slots__ = ("_actor", "_context", "_exempt", "_required")
+
+    def __init__(
+        self,
+        app: Flask | None = None,
+        *,
+        actor: ActorResolver | None = None,
+        context: ContextResolver | None = None,
+        required: bool = False,
+    ) -> None:
+        self._actor = actor
+        self._context = context
+        self._required = required
+        self._exempt: set[Callable[..., Any]] = set()
+        if app is not None:
+            self.init_app(app)
+
+    def init_app(
+        self,
+        app: Flask,
+        *,
+        actor: ActorResolver | None = None,
+        context: ContextResolver | None = None,
+        required: bool | None = None,
+    ) -> None:
+        """Set up `app`; the keywords given here replace those of the constructor for it."""
+        if _EXTENSION in app.extensions:
+            raise RuntimeError("Auditstream is already initialized on this application")
+        resolver = actor if actor is not None else self._actor
+        if resolver is None:
+            raise TypeError("Auditstream needs an `actor` resolver")
+        settings = _Settings(
+            actor=resolver,
+            context=context if context is not None else self._context,
+            required=self._required if required is None else required,
+            exempt=self._exempt,
+        )
+        app.extensions[_EXTENSION] = settings
+        app.wsgi_app = _Middleware(app.wsgi_app)  # type: ignore[method-assign]
+        app.before_request(_open_scope)
+        app.teardown_request(_close_manual_scope)
+        # Only when the application has none yet: one it registers later replaces this one.
+        if ActorRequiredError not in app.error_handler_spec[None][None]:
+            app.register_error_handler(ActorRequiredError, _unauthorized)
+
+    def exempt(self, view: F) -> F:
+        """Decorator: `view` runs without an actor even when `required` is set."""
+        self._exempt.add(view)
+        return view
+
+
+def _is_exempt(app: Flask, settings: _Settings) -> bool:
+    endpoint = request.endpoint
+    if endpoint is None:
+        return False
+    if endpoint == "static" or endpoint.endswith(".static"):
+        return True
+    return app.view_functions.get(endpoint) in settings.exempt
+
+
+def _open_scope() -> None:
+    settings: _Settings = current_app.extensions[_EXTENSION]
+    actor = settings.actor(request)
+    if actor is None:
+        if settings.required and not _is_exempt(current_app, settings):
+            raise ActorRequiredError()
+        return
+    context = settings.context(request) if settings.context is not None else None
+    scope = Scope.build(actor, context)
+    token = _current.set(scope)
+    if not _isolated.get():
+        # No middleware around this request (a test_request_context pushed by hand): the
+        # scope would outlive it in the caller's context, so teardown resets it.
+        g.setdefault(_TOKEN, token)
+
+
+def _close_manual_scope(_error: BaseException | None) -> None:
+    token: contextvars.Token[Scope | None] | None = g.pop(_TOKEN, None)
+    if token is not None:
+        _current.reset(token)
+
+
+def _unauthorized(error: ActorRequiredError) -> Any:
+    # A 401 handler of the application renders it; otherwise werkzeug's 401 page.
+    return current_app.handle_http_exception(Unauthorized(description=str(error)))
