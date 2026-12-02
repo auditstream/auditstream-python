@@ -194,12 +194,19 @@ def _picks_its_cursor(cls: type[extensions.connection], after: type | None = Non
     return any("cursor" in vars(k) for k in classes if k is not extensions.connection)
 
 
+_own_classes: dict[type[extensions.connection], type[extensions.cursor]] = {}
+
+
 def _own_cursor_class(conn: extensions.connection, cursor: Any) -> type[extensions.cursor]:
     """The cursor class `cursor()` (the connection's method, unbound) creates by itself: read
-    from a probe cursor, which an unnamed cursor creates without a word to the server."""
-    probe = cursor(conn)
-    probe.close()
-    return type(probe)
+    once per connection class from a probe cursor, which an unnamed cursor creates without a
+    word to the server. psycopg2's connection classes pick it from their class alone."""
+    own = _own_classes.get(type(conn))
+    if own is None:
+        probe = cursor(conn)
+        probe.close()
+        own = _own_classes[type(conn)] = type(probe)
+    return own
 
 
 class AuditConnection(extensions.connection):
