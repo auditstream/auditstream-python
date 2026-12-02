@@ -8,6 +8,9 @@ crosses directories, so it covers every subdirectory of `tests/`.
 
 import sys
 
+# One registration of the shared fixtures, so that session fixtures run once per session.
+pytest_plugins = ["tests.support.fixtures"]
+
 PY314_ONLY = "*_py314.py"
 
 collect_ignore_glob = [] if sys.version_info >= (3, 14) else [PY314_ONLY]
