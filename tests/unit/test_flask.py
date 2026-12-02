@@ -4,6 +4,7 @@ responses and the paths around the middleware."""
 
 from __future__ import annotations
 
+import functools
 import io
 from collections.abc import Iterator
 from typing import Any
@@ -390,3 +391,25 @@ def test_only_flask_static_views_are_exempt() -> None:
     client = no_static.test_client()
     assert client.post("/static").status_code == 401
     assert client.post("/admin/static-pages").status_code == 401
+
+
+def test_exempt_survives_a_wrapping_decorator_and_redirects_need_no_actor() -> None:
+    app, ext = make_app(required=True)
+
+    def wrapping(view: Any) -> Any:
+        @functools.wraps(view)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            return view(*args, **kwargs)
+
+        return wrapper
+
+    @app.get("/health/")
+    @wrapping
+    @ext.exempt
+    def health() -> str:
+        return "ok"
+
+    client = app.test_client()
+    assert client.get("/health/").data == b"ok"
+    # The trailing-slash redirect runs no view.
+    assert client.get("/health").status_code == 308

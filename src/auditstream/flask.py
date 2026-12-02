@@ -20,6 +20,7 @@ the authentication extensions whose user the resolver reads.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Final, TypeVar, final
 
 from flask import Blueprint, Flask, Request, current_app, request
 from werkzeug.exceptions import Unauthorized
+from werkzeug.routing import RequestRedirect
 
 from auditstream._model import Actor, Context, Scope
 from auditstream._scope import _current
@@ -46,6 +48,7 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 _EXTENSION: Final = "auditstream"
 _TOKEN: Final = "_auditstream_token"
+_EXEMPT: Final = "_auditstream_exempt"
 
 # True in the context the middleware made for a request until the hook of that request runs:
 # a request context pushed by hand later in the same context (inside a view, say) sees False.
@@ -58,7 +61,9 @@ class ActorRequiredError(InvalidActorError):
     """`required` is set, the view is not exempt, and the resolver returned `None`.
 
     The view does not run. Flask answers 401 Unauthorized; the application can render it with
-    `errorhandler(ActorRequiredError)` or `errorhandler(401)`.
+    `errorhandler(ActorRequiredError)` or `errorhandler(401)`. The default answer has no
+    `WWW-Authenticate` header (RFC 9110, 15.5.2): the scheme is the application's, so add it in
+    such a handler.
 
     Deviation from DESIGN 1.7, which also lists werkzeug's `Unauthorized` as a base: both bases
     define `code`, read by Flask and werkzeug as the HTTP status (401) and by `AuditstreamError`
@@ -200,15 +205,20 @@ class Auditstream:
             app.register_error_handler(ActorRequiredError, _unauthorized)
 
     def exempt(self, view: F) -> F:
-        """Decorator: `view` runs without an actor even when `required` is set."""
+        """Decorator: `view` runs without an actor even when `required` is set. The mark is an
+        attribute that `functools.wraps` copies, so decorators applied above it keep it."""
         self._exempt.add(view)
+        with contextlib.suppress(AttributeError, TypeError):
+            setattr(view, _EXEMPT, True)
         return view
 
 
 def _is_exempt(app: Flask, settings: _Settings) -> bool:
+    if isinstance(request.routing_exception, RequestRedirect):
+        return True  # a missing trailing slash: the redirect runs no view
     endpoint = request.endpoint
     if endpoint is None:
-        return False
+        return False  # 404 and 405 are answered 401 too: the hook runs before routing errors
     rule = request.url_rule
     if request.method == "OPTIONS" and getattr(rule, "provide_automatic_options", False):
         return True  # Flask answers it without the view; CORS preflights carry no credentials
@@ -217,7 +227,7 @@ def _is_exempt(app: Flask, settings: _Settings) -> bool:
         return False
     if view is settings.static_view or _is_blueprint_static(view):
         return True
-    return view in settings.exempt
+    return view in settings.exempt or getattr(view, _EXEMPT, False) is True
 
 
 def _is_blueprint_static(view: Callable[..., Any]) -> bool:
