@@ -1,0 +1,226 @@
+"""Concurrency under load with psycopg 3 (DESIGN 3.4 and 7): no statement is recorded with
+another caller's actor, and a statement sent with no scope is recorded with none.
+
+Each statement writes, in the same row, the actor ID it expects (`writer`, NULL without a
+scope); `db.misattributed` then checks every change of the test's `run` (DESIGN 7). The
+advisories of the TypeScript SDK each have a test here: GHSA-48fr-5748-rm6m (work queued on a
+pool ran under the wrong actor; tagged prepared statements leaked) and GHSA-8x7w-74gw-268h
+(concurrent transactions batched together got the wrong actor).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import random
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+from psycopg_pool import AsyncConnectionPool, ConnectionPool
+
+from auditstream import audit
+from auditstream.psycopg import AsyncAuditConnection, AuditConnection
+from tests.support import db
+from tests.support.db import Database
+
+INSERT = "INSERT INTO note (run, writer, body) VALUES (%s, %s, 'x')"
+SLOW_INSERT = "INSERT INTO note (run, writer, body) SELECT %s, %s, 'x' FROM pg_sleep(%s)"
+PREPARED_TAGS = (
+    "SELECT count(*) FROM pg_prepared_statements"
+    " WHERE statement LIKE '%' || 'auditstream' || '=' || '%'"
+)
+THREADS = 64
+STATEMENTS = 25
+
+
+def actor_of(worker: int) -> dict[str, str] | None:
+    """One actor per worker; every fourth worker runs without a scope."""
+    return None if worker % 4 == 0 else {"type": "user", "id": f"user-{worker}"}
+
+
+def scope_of(actor: dict[str, str] | None) -> contextlib.AbstractContextManager[Any]:
+    return contextlib.nullcontext() if actor is None else audit.scope(actor)
+
+
+def in_threads(count: int, work: Callable[[int], None]) -> None:
+    """Run `work(0)` to `work(count - 1)` at once, each in its own thread; re-raise failures."""
+    start = threading.Barrier(count)
+
+    def started(worker: int) -> None:
+        start.wait()
+        work(worker)
+
+    with ThreadPoolExecutor(max_workers=count) as executor:
+        for future in [executor.submit(started, worker) for worker in range(count)]:
+            future.result()
+
+
+def assert_attributed(run: str, expected: int) -> None:
+    with db.connect() as conn:
+        assert db.misattributed(conn, run, expected) == []
+
+
+def test_threads_share_a_pool(database: Database) -> None:
+    """64 threads, 25 statements each, on a pool of 4, with random `pg_sleep`. The scope is entered
+    before the checkout or after it: either way the actor is the one read at `execute`."""
+    run = str(uuid.uuid4())
+    pool = ConnectionPool(
+        database.dsn, min_size=4, max_size=4, connection_class=AuditConnection, open=False
+    )
+
+    def work(worker: int) -> None:
+        actor = actor_of(worker)
+        writer = actor and actor["id"]
+        rng = random.Random(worker)
+        for statement in range(STATEMENTS):
+            params = (run, writer, rng.uniform(0, 0.004))
+            if statement % 2:
+                with scope_of(actor), pool.connection() as conn:
+                    conn.execute(SLOW_INSERT, params)
+            else:
+                with pool.connection() as conn, scope_of(actor):
+                    conn.execute(SLOW_INSERT, params)
+
+    with pool:
+        in_threads(THREADS, work)
+    assert_attributed(run, THREADS * STATEMENTS)
+
+
+def test_tasks_share_an_async_pool(database: Database) -> None:
+    run = str(uuid.uuid4())
+
+    async def work(pool: AsyncConnectionPool[Any], worker: int) -> None:
+        actor = actor_of(worker)
+        writer = actor and actor["id"]
+        rng = random.Random(worker)
+        for _ in range(STATEMENTS):
+            await asyncio.sleep(rng.uniform(0, 0.002))
+            async with pool.connection() as conn:
+                if actor is None:
+                    await conn.execute(SLOW_INSERT, (run, None, rng.uniform(0, 0.004)))
+                else:
+                    async with audit.scope(actor):
+                        await conn.execute(SLOW_INSERT, (run, writer, rng.uniform(0, 0.004)))
+
+    async def main() -> None:
+        pool = AsyncConnectionPool(
+            database.dsn,
+            min_size=4,
+            max_size=4,
+            connection_class=AsyncAuditConnection,
+            open=False,
+        )
+        async with pool:
+            await asyncio.gather(*(work(pool, worker) for worker in range(THREADS)))
+
+    asyncio.run(main())
+    assert_attributed(run, THREADS * STATEMENTS)
+
+
+def test_pipeline_transactions_from_threads(database: Database) -> None:
+    """GHSA-8x7w-74gw-268h: 32 threads send pipelined transactions on a shared pool of 4. Each
+    `execute` is tagged with its own caller's scope, a nested scope included, when it is
+    queued."""
+    run = str(uuid.uuid4())
+    pool = ConnectionPool(
+        database.dsn, min_size=4, max_size=4, connection_class=AuditConnection, open=False
+    )
+
+    def work(worker: int) -> None:
+        actor = actor_of(worker)
+        writer = actor and actor["id"]
+        nested = {"type": "service", "id": f"job-{worker}"}
+        rng = random.Random(worker)
+        for _ in range(5):
+            with pool.connection() as conn, conn.pipeline(), conn.transaction(), scope_of(actor):
+                conn.execute(SLOW_INSERT, (run, writer, rng.uniform(0, 0.002)))
+                with audit.scope(nested):
+                    conn.execute(INSERT, (run, nested["id"]))
+                conn.execute(INSERT, (run, writer))
+
+    with pool:
+        in_threads(32, work)
+    assert_attributed(run, 32 * 5 * 3)
+
+
+def wait_until(condition: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.005)
+
+
+def test_pool_of_one_hands_the_connection_to_a_waiter(database: Database) -> None:
+    """GHSA-48fr-5748-rm6m: the holder writes and releases to a waiter that queued meanwhile;
+    each records its own scope, and the unscoped one records none."""
+    run = str(uuid.uuid4())
+    pool = ConnectionPool(
+        database.dsn, min_size=1, max_size=1, connection_class=AuditConnection, open=False
+    )
+    pairs = [
+        (actor_of(1), actor_of(0)),  # scoped holder, unscoped waiter
+        (actor_of(0), actor_of(2)),  # unscoped holder, scoped waiter
+        (actor_of(3), actor_of(5)),  # two actors
+    ]
+    used: list[object] = []
+
+    def handover(holder: dict[str, str] | None, waiter: dict[str, str] | None) -> None:
+        held = threading.Event()
+
+        def hold(_: int) -> None:
+            with scope_of(holder), pool.connection() as conn:
+                used.append(conn)
+                held.set()
+                wait_until(lambda: pool.get_stats().get("requests_waiting", 0) >= 1)
+                conn.execute(INSERT, (run, holder and holder["id"]))
+
+        def wait(_: int) -> None:
+            assert held.wait(10)
+            with scope_of(waiter), pool.connection() as conn:
+                used.append(conn)
+                conn.execute(INSERT, (run, waiter and waiter["id"]))
+
+        in_threads(2, lambda worker: (hold if worker == 0 else wait)(worker))
+
+    with pool:
+        for holder, waiter in pairs:
+            handover(holder, waiter)
+    assert len({id(conn) for conn in used}) == 1  # one connection, handed over each time
+    assert_attributed(run, 2 * len(pairs))
+
+
+def test_executemany_while_another_thread_uses_the_connection(database: Database) -> None:
+    """A tagged `executemany` under `prepare_threshold=0` lifts preparation for the whole
+    connection while it runs (DESIGN 3.2). Another thread on the same connection keeps its
+    own actor, no tagged statement is prepared, and the threshold comes back."""
+    run = str(uuid.uuid4())
+    with AuditConnection.connect(database.dsn, prepare_threshold=0) as conn:
+
+        def work(worker: int) -> None:
+            if worker == 0:
+                with audit.scope({"type": "user", "id": "alice"}):
+                    for _ in range(20):
+                        conn.cursor().executemany(INSERT, [(run, "alice")] * 5)
+                return
+            for statement in range(40):
+                if statement % 2:
+                    with audit.scope({"type": "user", "id": "bob"}):
+                        conn.execute(INSERT, (run, "bob"))
+                else:
+                    conn.execute(INSERT, (run, None))
+
+        in_threads(2, work)
+        assert conn.prepare_threshold == 0
+        for _ in range(2):
+            conn.execute(INSERT, (run, None))  # prepared again, now that the guard is gone
+        # Through PgBouncer, pg_prepared_statements is read in the same transaction.
+        assert conn.execute(PREPARED_TAGS).fetchone() == (0,)
+        untagged = conn.execute("SELECT count(*) FROM pg_prepared_statements").fetchone()
+        assert untagged is not None
+        assert untagged[0] > 0
+        assert db.misattributed(conn, run, 100 + 40 + 2) == []
+        conn.rollback()
