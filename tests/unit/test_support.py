@@ -1,14 +1,17 @@
-"""The test scaffolding itself: environment and fixture loader."""
+"""The test scaffolding itself: environment, fixture loader and collection rule."""
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
+from tests import conftest
 from tests.support import env, spec
 
 TRANSPORT_FILES = ("active-scope", "decode", "encode", "precedence")
@@ -152,3 +155,20 @@ def test_good_environment_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AUDITSTREAM_TEST_PG_MAJOR", "15")
     assert env.pooler() == "pgbouncer"
     assert env.pg_major() == 15
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["tests/unit/test_templates_py314.py", "tests/integration/deep/test_templates_py314.py"],
+)
+def test_template_modules_are_collected_on_314_only(path: str) -> None:
+    ignored = any(
+        fnmatch.fnmatch(f"/repo/{path}", f"/repo/tests/{pattern}")
+        for pattern in conftest.collect_ignore_glob
+    )
+    assert ignored is (sys.version_info < (3, 14))
+
+
+def test_other_modules_are_always_collected() -> None:
+    pattern = f"/repo/tests/{conftest.PY314_ONLY}"
+    assert not fnmatch.fnmatch("/repo/tests/unit/test_templates.py", pattern)
