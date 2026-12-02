@@ -13,11 +13,23 @@ import re
 from decimal import Decimal
 from typing import Literal, NamedTuple, TypeAlias
 
-from auditstream._lexer import TAIL_WINDOW
+from auditstream._lexer import (
+    TAIL_WINDOW,
+    has_marker,
+    may_end_with_run,
+    scan_tail,
+)
 from auditstream._model import ACTOR_TYPES, MAX_PAYLOAD_BYTES, Actor, Context, Scope
-from auditstream._sqlcommenter import find_tag
+from auditstream._sqlcommenter import AUDITSTREAM_KEY, find_tag
 
-__all__ = ["Decoded", "DecodedJSON", "decode_sql", "encode", "is_tagged"]
+__all__ = [
+    "Decoded",
+    "DecodedJSON",
+    "decode_sql",
+    "encode",
+    "is_tagged",
+    "tag_sql",
+]
 
 # The longest unpadded base64url value of the `auditstream` key: `ceil(512 * 4 / 3)`.
 _MAX_ENCODED_CHARS = 683
@@ -214,3 +226,40 @@ def decode_sql(sql: str) -> Decoded:
 def is_tagged(sql: str) -> bool:
     """`sql` ends with a comment that readers record as a valid actor."""
     return decode_sql(sql).actor_source == "comment"
+
+
+# The statement functions (DESIGN 2.4).
+
+
+_MARKER_PREFIX = AUDITSTREAM_KEY + "="
+
+
+def _append(sql: str, scope: Scope, after_line_comment: bool) -> str:
+    """`sql` with the scope's comment at its very end, after a space, or after a line feed
+    when `sql` ends inside a `--` comment ("Comment placement and grammar")."""
+    separator = "\n" if after_line_comment else " "
+    return f"{sql}{separator}{scope.comment}"
+
+
+def tag_sql(
+    sql: str, scope: Scope | None = None, *, standard_conforming_strings: bool = True
+) -> str:
+    """`sql` with the scope's tag appended, unless it already ends with a tag (for any actor),
+    as the TypeScript SDK's `tagSql` does. `sql` itself when `scope` is `None`.
+
+    "Already ends with a tag" is decided lexically ("Comment placement and grammar"): the
+    statement's last element, after its last SQL token, is a block comment that readers
+    extract and record as a valid actor. A tag inside a string literal, a `--` comment or a
+    look-alike comment does not count. Inside an active scope, drivers use `retag_sql`, which
+    replaces a tag for another actor; `tag_sql` is for text built outside any driver.
+    """
+    if scope is None:
+        return sql
+    if not (has_marker(sql) or may_end_with_run(sql)):
+        return _append(sql, scope, after_line_comment=False)
+    tail = scan_tail(sql, standard_conforming_strings=standard_conforming_strings)
+    last = tail.run[-1] if tail.ends_with_block else None
+    if last is not None and last.closed and last.slash_free and is_tagged(sql):
+        # The lexically final comment is the one `decode_sql` reads (its body holds no `/`).
+        return sql
+    return _append(sql, scope, tail.ends_in_line_comment)
