@@ -1,0 +1,17 @@
+{
+  "specVersion": "0.2.1",
+  "repository": "auditstream/auditstream",
+  "tag": "spec-v0.2.1",
+  "asset": "auditstream-spec-0.2.1.tar.gz",
+  "tarballSha256": "f5b93fe5c2adb1f988ecce142e71fb499567db512760e8f9fe3e0e97c4f32d73",
+  "files": {
+    "README.md": "cd267258aa83b3ed4720980f4e7feb3d84c8e78c43b024a2f431934f58653460",
+    "capture/edge-tables.json": "ead89dee36aef97a6f43541549552f1472b0738fbad38313224fd4cd24775005",
+    "capture/kit-t1-t9.json": "08d388a5e36cf712387ae4f555454403523ac45d8bf5cad1833260f815d8227e",
+    "fixture.schema.json": "abb25865d189e488ae40e01a6f1c644d4f19549b2b96e9c3e8fbeb6685eda216",
+    "transport/active-scope.json": "ee2ab55b25fad94b31f6a2c8a15caf6065a3b365c1e712bc45ceee0eb986011d",
+    "transport/decode.json": "2d38088c9ba8136133258aaf16e36deca96a8976e26d94c80291a370f426fde6",
+    "transport/encode.json": "ae42214061738b1492f8f1fe747b9ba3d34ba2976aab0b775b62f037e8e10766",
+    "transport/precedence.json": "c9e699f9ba4ecd7c2b84c68134d18980d4da382039edd499d252859d61b5b44f"
+  }
+}
