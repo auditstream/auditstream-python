@@ -3,6 +3,12 @@
 With log_statement = all, an extended-protocol execution is logged as `execute <name>: <sql>`,
 and an unnamed one as `execute <unnamed>: <sql>`. A named execution, or a SQL-level PREPARE,
 whose text carries the tag means that a tagged statement was prepared: the SDK must never do it.
+A PREPARE is found anywhere in a simple-query entry (after a comment, or after another statement
+and a `;`). That can flag a tagged statement that only mentions PREPARE in a literal: the scan
+errs on the side of failing.
+
+No log, or a log without any statement (log_statement not applied), fails too: the scan would
+find nothing there whatever the SDK did.
 
     python scripts/ci/check_prepared.py <postgresql.log>...
 """
@@ -13,7 +19,8 @@ from pathlib import Path
 
 TAG = "auditstream" + "="
 NAMED = re.compile(r"\bLOG:\s+(?:duration: [\d.]+ ms\s+)?execute (?!<unnamed>)[^:\s]+:")
-PREPARE = re.compile(r"\bstatement:\s*PREPARE\b", re.IGNORECASE)
+LOGGED = re.compile(r"\bLOG:\s+(?:duration: [\d.]+ ms\s+)?(?:statement|execute [^:\s]+):")
+PREPARE = re.compile(r"\bstatement:.*\bPREPARE\s+\w", re.IGNORECASE | re.DOTALL)
 
 
 def entries(text: str) -> list[str]:
@@ -22,10 +29,18 @@ def entries(text: str) -> list[str]:
 
 
 def main(paths: list[str]) -> int:
+    if not paths:
+        print("no PostgreSQL log given")
+        return 1
+    logged = {path: entries(Path(path).read_text(errors="replace")) for path in paths}
+    silent = [path for path, found in logged.items() if not any(map(LOGGED.search, found))]
+    if silent:
+        print(f"no statement logged (is log_statement = all?) in: {', '.join(silent)}")
+        return 1
     hits = [
         f"{path}: {entry[:400]}"
-        for path in paths
-        for entry in entries(Path(path).read_text(errors="replace"))
+        for path, found in logged.items()
+        for entry in found
         if TAG in entry and (NAMED.search(entry) or PREPARE.search(entry))
     ]
     print(f"{len(hits)} tagged statement(s) prepared on the server")
