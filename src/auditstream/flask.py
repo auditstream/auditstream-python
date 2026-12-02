@@ -16,6 +16,10 @@ up to `close()`. A `before_request` function, appended after those already regis
 the actor and opens the scope there, so the scope lasts until the server closes the response,
 for streamed responses too, and never reaches another request. Initialize the extension after
 the authentication extensions whose user the resolver reads.
+
+With Flask-SQLAlchemy, `Auditstream(app, actor=..., sqlalchemy=db)` after `db.init_app(app)`
+instruments every engine of `db` for the app (`auditstream.sqlalchemy.instrument_engine`). Async
+views run through asgiref, which copies the request's context, so they see its scope.
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ from auditstream.errors import InvalidActorError
 
 if TYPE_CHECKING:
     from _typeshed.wsgi import StartResponse, WSGIApplication, WSGIEnvironment
+    from flask_sqlalchemy import SQLAlchemy
 
 __all__ = ["ActorRequiredError", "ActorResolver", "Auditstream", "ContextResolver"]
 
@@ -157,9 +162,11 @@ class Auditstream:
       ID, IP or user agent is recorded unless the application provides it).
     - `required=True` denies a request without an actor on a view that is not exempt with
       `ActorRequiredError` (401), before the view runs. Static files are exempt.
+    - `sqlalchemy=db`, a Flask-SQLAlchemy extension already initialized on the app: every
+      engine of `db` for the app is instrumented (`postgresql+psycopg` or `+psycopg2` only).
     """
 
-    __slots__ = ("_actor", "_context", "_exempt", "_required")
+    __slots__ = ("_actor", "_context", "_db", "_exempt", "_required")
 
     def __init__(
         self,
@@ -168,10 +175,12 @@ class Auditstream:
         actor: ActorResolver | None = None,
         context: ContextResolver | None = None,
         required: bool = False,
+        sqlalchemy: SQLAlchemy | None = None,
     ) -> None:
         self._actor = actor
         self._context = context
         self._required = required
+        self._db = sqlalchemy
         self._exempt: set[Callable[..., Any]] = set()
         if app is not None:
             self.init_app(app)
@@ -183,6 +192,7 @@ class Auditstream:
         actor: ActorResolver | None = None,
         context: ContextResolver | None = None,
         required: bool | None = None,
+        sqlalchemy: SQLAlchemy | None = None,
     ) -> None:
         """Set up `app`; the keywords given here replace those of the constructor for it."""
         if _EXTENSION in app.extensions:
@@ -190,6 +200,10 @@ class Auditstream:
         resolver = actor if actor is not None else self._actor
         if resolver is None:
             raise TypeError("Auditstream needs an `actor` resolver")
+        db = sqlalchemy if sqlalchemy is not None else self._db
+        if db is not None:
+            # Before the app is set up: an error leaves it without the extension.
+            _instrument_engines(app, db)
         settings = _Settings(
             actor=resolver,
             context=context if context is not None else self._context,
@@ -219,6 +233,22 @@ class Auditstream:
         with contextlib.suppress(AttributeError, TypeError):
             setattr(view, _EXEMPT, (*getattr(view, _EXEMPT, ()), self._exempt))
         return view
+
+
+def _instrument_engines(app: Flask, db: SQLAlchemy) -> None:
+    # Flask-SQLAlchemy 3 creates the app's engines in `db.init_app(app)` and registers itself
+    # as app.extensions["sqlalchemy"]; before that there is nothing to instrument.
+    if app.extensions.get("sqlalchemy") is not db:
+        raise RuntimeError(
+            "Auditstream(sqlalchemy=db) needs db.init_app(app) first: initialize Auditstream "
+            "after Flask-SQLAlchemy, with the SQLAlchemy instance initialized on this app"
+        )
+    from auditstream.sqlalchemy import instrument_engine  # noqa: PLC0415 (only with SQLAlchemy)
+
+    with app.app_context():
+        engines = list(db.engines.values())
+    for engine in engines:
+        instrument_engine(engine)
 
 
 def _is_exempt(app: Flask, settings: _Settings) -> bool:
