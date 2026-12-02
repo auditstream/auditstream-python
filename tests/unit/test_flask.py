@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from flask import Blueprint, Flask, Request, request, send_file, stream_with_context
+from werkzeug.exceptions import Unauthorized
 from werkzeug.test import EnvironBuilder
 from werkzeug.wsgi import FileWrapper
 
@@ -344,3 +345,28 @@ def test_automatic_options_answers_need_no_actor() -> None:
     assert client.post("/write").status_code == 401
     # A view that answers OPTIONS itself is not exempt.
     assert client.options("/own-options").status_code == 401
+
+
+def test_unauthorized_as_a_base_breaks_the_401() -> None:
+    """Why ActorRequiredError does not derive from werkzeug's Unauthorized, as DESIGN 1.7
+    writes: `code` would be "INVALID_ACTOR", which Flask uses as the HTTP status."""
+
+    class Both(InvalidActorError, Unauthorized):
+        def __init__(self, message: str) -> None:
+            Unauthorized.__init__(self, description=message)  # werkzeug's attributes
+
+    app = Flask(__name__)
+    handled: list[Exception] = []
+
+    @app.errorhandler(401)
+    def render(error: Exception) -> tuple[str, int]:
+        handled.append(error)
+        return "", 401
+
+    @app.get("/")
+    def view() -> str:
+        raise Both("no actor")
+
+    assert Both.code == "INVALID_ACTOR"
+    assert app.test_client().get("/").status == "0 INVALID_ACTOR"
+    assert handled == []

@@ -59,6 +59,14 @@ class ActorRequiredError(InvalidActorError):
 
     The view does not run. Flask answers 401 Unauthorized; the application can render it with
     `errorhandler(ActorRequiredError)` or `errorhandler(401)`.
+
+    Deviation from DESIGN 1.7, which also lists werkzeug's `Unauthorized` as a base: both bases
+    define `code`, read by Flask and werkzeug as the HTTP status (401) and by `AuditstreamError`
+    as the error code ("INVALID_ACTOR"). With both bases Flask answers the status
+    "0 INVALID_ACTOR" and never calls an `errorhandler(401)` (shown by
+    `test_unauthorized_as_a_base_breaks_the_401` in tests/unit/test_flask.py). So the error keeps
+    the SDK's `code`, carries the HTTP status as `status_code`, and `init_app` registers a
+    handler that renders it as werkzeug's 401.
     """
 
     status_code: Final = 401
@@ -105,8 +113,11 @@ class _Middleware:
         ctx = contextvars.copy_context()
         result = ctx.run(self._start, environ, start_response)
         file_wrapper = environ.get("wsgi.file_wrapper")
+        # The server may send it with sendfile; it runs no application code. A server whose
+        # file_wrapper is a factory, not a class, gets the result wrapped: still correct, only
+        # without sendfile.
         if isinstance(file_wrapper, type) and isinstance(result, file_wrapper):
-            return result  # the server may send it with sendfile; it runs no application code
+            return result
         return _ContextIterable(ctx, result)
 
     def _start(self, environ: WSGIEnvironment, start_response: StartResponse) -> Iterable[bytes]:
