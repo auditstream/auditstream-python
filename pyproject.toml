@@ -38,8 +38,10 @@ dev = [
   "hypothesis>=6.100",
   "mypy>=1.13",
   "psycopg[binary,pool]>=3.2",
+  "psycopg2-binary>=2.9.10",
   "pytest>=8.3",
   "ruff>=0.8",
+  "types-psycopg2>=2.9",
 ]
 
 [build-system]
