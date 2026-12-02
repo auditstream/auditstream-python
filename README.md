@@ -95,6 +95,8 @@ own `BEGIN`/`COMMIT`/`SAVEPOINT`, which write nothing. Behind PgBouncer before 1
 Install `psycopg2` or `psycopg2-binary` yourself; there is no extra for it.
 
 ```python
+from psycopg2.pool import ThreadedConnectionPool
+
 import auditstream.psycopg2
 from auditstream.psycopg2 import AuditConnection, instrument
 

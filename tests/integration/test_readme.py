@@ -11,6 +11,7 @@ from auditstream import audit
 from auditstream.psycopg import AuditConnection
 from tests.support import db
 from tests.support.db import Database
+from tests.support.drivers import PREPARED_TAGS
 
 README = Path(__file__).resolve().parents[2] / "README.md"
 SENT = (
@@ -18,10 +19,6 @@ SENT = (
     " /*auditstream='eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0'*/"
 )
 RECORDED = '{"id": "usr_42", "type": "user"}'
-PREPARED_TAGS = (
-    "SELECT count(*) FROM pg_prepared_statements"
-    " WHERE statement LIKE '%' || 'auditstream' || '=' || '%'"
-)
 
 
 def quick_start_calls() -> dict[str, Any]:
@@ -71,3 +68,25 @@ def test_quick_start(database: Database) -> None:
             assert conn.execute(PREPARED_TAGS, prepare=False).fetchone() == (0,)
         finally:
             conn.rollback()
+
+
+def test_the_psycopg2_snippet_runs_and_audits(database: Database) -> None:
+    """The README's psycopg2 block, run as written with `dsn` given: both connections it makes
+    record the scope's actor."""
+    from auditstream.psycopg2 import AuditCursor  # noqa: PLC0415
+
+    section = README.read_text(encoding="utf-8").split("## psycopg2\n", 1)[1].split("\n## ")[0]
+    block = re.search(r"```python\n(.*?)```", section, re.S)
+    assert block is not None, "no python block in the psycopg2 section"
+    names: dict[str, Any] = {"dsn": database.dsn}
+    exec(block[1], names)  # the README's own code
+    pool = names["pool"]
+    for conn in (names["conn"], pool.getconn()):
+        cur = conn.cursor()
+        assert isinstance(cur, AuditCursor)
+        with audit.scope({"type": "user", "id": "usr_42"}):
+            cur.execute("INSERT INTO note (body) VALUES ('readme')")
+        assert [actor["id"] for actor, _, _ in db.changes(conn)] == ["usr_42"]
+        conn.rollback()
+    names["conn"].close()
+    pool.closeall()
