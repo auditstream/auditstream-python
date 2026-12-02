@@ -306,3 +306,21 @@ def test_a_request_context_pushed_inside_a_view_keeps_the_actor_of_the_request()
 
     got = app.test_client().get("/nested", headers=as_("alice"))
     assert got.json == {"ids": ["alice", "mallory", "alice"]}
+
+
+def test_teardown_functions_run_under_the_scope_on_both_paths() -> None:
+    seen: list[str | None] = []
+    app = Flask(__name__)
+    app.add_url_rule("/me", "me", lambda: {"id": current_id()})
+
+    # Registered before the extension's: teardown functions run in reverse order.
+    @app.teardown_request
+    def record(_error: BaseException | None) -> None:
+        seen.append(current_id())
+
+    Auditstream(app, actor=header_actor)
+    with app.test_request_context("/me", headers=as_("alice")):
+        app.preprocess_request()
+    app.test_client().get("/me", headers=as_("bob"))
+    assert seen == ["alice", "bob"]
+    assert audit.current() is None

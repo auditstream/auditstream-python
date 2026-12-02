@@ -177,7 +177,9 @@ class Auditstream:
         app.extensions[_EXTENSION] = settings
         app.wsgi_app = _Middleware(app.wsgi_app)  # type: ignore[method-assign]
         app.before_request(_open_scope)
-        app.teardown_request(_close_manual_scope)
+        # First in the list: teardown functions run in reverse order, so the application's own,
+        # registered before or after, still run under the scope.
+        app.teardown_request_funcs.setdefault(None, []).insert(0, _close_manual_scope)
         # Only when the application has none yet: one it registers later replaces this one.
         if ActorRequiredError not in app.error_handler_spec[None][None]:
             app.register_error_handler(ActorRequiredError, _unauthorized)
