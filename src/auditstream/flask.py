@@ -25,7 +25,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, TypeVar, final
 
-from flask import Flask, Request, current_app, request
+from flask import Blueprint, Flask, Request, current_app, request
 from werkzeug.exceptions import Unauthorized
 
 from auditstream._model import Actor, Context, Scope
@@ -133,6 +133,7 @@ class _Settings:
     context: ContextResolver | None
     required: bool
     exempt: set[Callable[..., Any]]
+    static_view: Callable[..., Any] | None
 
 
 @final
@@ -184,6 +185,9 @@ class Auditstream:
             context=context if context is not None else self._context,
             required=self._required if required is None else required,
             exempt=self._exempt,
+            # Flask's own static view, made by Flask.__init__; any other view named `static`
+            # (no static folder, a blueprint view) is not exempt.
+            static_view=app.view_functions.get("static") if app.has_static_folder else None,
         )
         app.extensions[_EXTENSION] = settings
         app.wsgi_app = _Middleware(app.wsgi_app)  # type: ignore[method-assign]
@@ -208,9 +212,19 @@ def _is_exempt(app: Flask, settings: _Settings) -> bool:
     rule = request.url_rule
     if request.method == "OPTIONS" and getattr(rule, "provide_automatic_options", False):
         return True  # Flask answers it without the view; CORS preflights carry no credentials
-    if endpoint == "static" or endpoint.endswith(".static"):
+    view = app.view_functions.get(endpoint)
+    if view is None:
+        return False
+    if view is settings.static_view or _is_blueprint_static(view):
         return True
-    return app.view_functions.get(endpoint) in settings.exempt
+    return view in settings.exempt
+
+
+def _is_blueprint_static(view: Callable[..., Any]) -> bool:
+    owner = getattr(view, "__self__", None)
+    return (
+        isinstance(owner, Blueprint) and owner.has_static_folder and view == owner.send_static_file
+    )
 
 
 def _open_scope() -> None:

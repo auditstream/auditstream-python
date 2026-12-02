@@ -370,3 +370,23 @@ def test_unauthorized_as_a_base_breaks_the_401() -> None:
     assert Both.code == "INVALID_ACTOR"
     assert app.test_client().get("/").status == "0 INVALID_ACTOR"
     assert handled == []
+
+
+def test_only_flask_static_views_are_exempt() -> None:
+    """An ordinary view named `static` is not a static file view: `required` applies to it."""
+    no_static = Flask(__name__, static_folder=None)
+    admin = Blueprint("admin", __name__, url_prefix="/admin")  # no static folder
+
+    @no_static.post("/static", endpoint="static")
+    def static() -> str:
+        return "ran"
+
+    @admin.post("/static-pages", endpoint="static")
+    def admin_static() -> str:
+        return "ran"
+
+    no_static.register_blueprint(admin)
+    Auditstream(no_static, actor=header_actor, required=True)
+    client = no_static.test_client()
+    assert client.post("/static").status_code == 401
+    assert client.post("/admin/static-pages").status_code == 401
