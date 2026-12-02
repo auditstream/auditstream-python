@@ -90,6 +90,24 @@ psycopg converts them as usual and the resulting text is tagged. Not tagged: ser
 own `BEGIN`/`COMMIT`/`SAVEPOINT`, which write nothing. Behind PgBouncer before 1.21 or with
 `max_prepared_statements = 0`, use `prepare_threshold=None`.
 
+## psycopg2
+
+Install `psycopg2` or `psycopg2-binary` yourself; there is no extra for it.
+
+```python
+import auditstream.psycopg2
+from auditstream.psycopg2 import AuditConnection, instrument
+
+conn = auditstream.psycopg2.connect(dsn)  # or instrument(psycopg2.connect(dsn))
+pool = ThreadedConnectionPool(1, 4, dsn, connection_factory=AuditConnection)
+```
+
+`execute`, `executemany`, `callproc`, `copy_expert` and `copy_from` carry the actor of the scope
+active when they are called; `extras.execute_batch` and `execute_values` too, one tag per page.
+psycopg2 never prepares statements on the server. Template strings cannot run on psycopg2:
+inside a scope they raise `UnsupportedQueryError`. Not tagged: named cursors
+(`conn.cursor(name=...)`), `copy_to`, and psycopg2's own `BEGIN`/`COMMIT`.
+
 ## License
 
 [MIT](LICENSE)
