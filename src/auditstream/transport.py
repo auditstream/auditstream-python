@@ -28,9 +28,11 @@ from auditstream._sqlcommenter import AUDITSTREAM_KEY, find_tag, read_pairs
 __all__ = [
     "Decoded",
     "DecodedJSON",
+    "Outgoing",
     "decode_sql",
     "encode",
     "is_tagged",
+    "outgoing",
     "retag_sql",
     "tag_sql",
 ]
@@ -235,6 +237,15 @@ def is_tagged(sql: str) -> bool:
 # The statement functions: what a driver sends (DESIGN 2.4).
 
 
+class Outgoing(NamedTuple):
+    """The text a driver sends for a statement, and whether it may be prepared on the server."""
+
+    text: str
+    #: `False` whenever the text contains `auditstream=`: such a statement must never become a
+    #: named or cached prepared statement ("Named prepared statements prohibition").
+    may_prepare: bool
+
+
 _MARKER_PREFIX = AUDITSTREAM_KEY + "="
 _NEWLINES = "\n\r"
 
@@ -397,3 +408,19 @@ def retag_sql(sql: str, scope: Scope, *, standard_conforming_strings: bool = Tru
     else:
         after_line_comment = tail.ends_in_line_comment
     return _append(stripped, scope, after_line_comment)
+
+
+def outgoing(
+    sql: str, scope: Scope | None, *, standard_conforming_strings: bool = True
+) -> Outgoing:
+    """What a driver sends for `sql` (DESIGN 3.1): the one function every integration calls.
+
+    Inside a scope, the text of `retag_sql`, never prepared. Outside a scope, `sql` unchanged
+    (an existing tag is kept), prepared only when it does not contain `auditstream=` at all:
+    a statement that may carry a tag never becomes a prepared statement, whatever the driver's
+    preparation threshold ("Named prepared statements prohibition").
+    """
+    if scope is None:
+        return Outgoing(sql, _MARKER_PREFIX not in sql)
+    text = retag_sql(sql, scope, standard_conforming_strings=standard_conforming_strings)
+    return Outgoing(text, may_prepare=False)

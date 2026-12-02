@@ -1,4 +1,4 @@
-"""`tag_sql` and `retag_sql` (DESIGN 1.6 and 2.4).
+"""`tag_sql`, `retag_sql` and `outgoing` (DESIGN 2.4).
 
 The `retag_sql` cases are those of the TypeScript SDK's `retag.test.ts`, with the same inputs
 and expected texts, plus the cases of DESIGN 2.4 that the TypeScript tests leave out (the
@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 
 from auditstream import Scope
-from auditstream.transport import decode_sql, retag_sql, tag_sql
+from auditstream.transport import Outgoing, decode_sql, outgoing, retag_sql, tag_sql
 from tests.support.tags import auditstream_keys, run_pairs
 
 A = Scope.build({"type": "user", "id": "alice"})
@@ -324,3 +324,33 @@ def test_retag_keeps_pairs_byte_for_byte() -> None:
     sql = f"SELECT 1 /*{pairs},auditstream='{ENC_A}'*/"
     out = check_retagged(sql)
     assert run_pairs(out) == [*pairs.split(","), f"auditstream='{ENC_B}'"]
+
+
+# outgoing
+
+
+def test_outgoing_inside_a_scope_is_never_prepared() -> None:
+    assert outgoing("SELECT 1", B) == Outgoing(f"SELECT 1 /*auditstream='{ENC_B}'*/", False)
+    tagged = tag_sql("SELECT 1", B)
+    assert outgoing(tagged, B) == Outgoing(tagged, False)
+
+
+@pytest.mark.parametrize(
+    ("sql", "may_prepare"),
+    [
+        ("SELECT 1", True),
+        (f"SELECT 1 {TP}", True),
+        (tag_sql("SELECT 1", A), False),
+        ("SELECT 'auditstream=x'", False),
+        ("SELECT 1 /*auditstream='!!!'*/", False),
+    ],
+)
+def test_outgoing_outside_a_scope_sends_the_text_unchanged(sql: str, may_prepare: bool) -> None:
+    assert outgoing(sql, None) == Outgoing(sql, may_prepare)
+
+
+def test_outgoing_passes_standard_conforming_strings() -> None:
+    sql = f"SELECT 'it\\'s' /*auditstream='{ENC_A}'*/"
+    off = outgoing(sql, B, standard_conforming_strings=False)
+    assert off.text == retag_sql(sql, B, standard_conforming_strings=False)
+    assert off.text != outgoing(sql, B).text
