@@ -117,13 +117,25 @@ CASES: dict[str, Case] = {
         f" {A}",
         {"body": "y" * 5000},
     ),
-    "standard-conforming-strings-off": Case(
+    # standard_conforming_strings (DESIGN 3.2: read from the reported parameter status). With
+    # the setting off, `\'` escapes a quote: B is inside the literal, or after it.
+    "scs-off-b-in-literal": Case(
         "",
         "'x'",
         f" RETURNING 'it\\'s */ /*{ESCAPED_B}*/'",
         "",
         f" {A}",
         {"?column?": f"it's */ /*{TAG_B}*/"},
+    ),
+    # Read with standard strings, `'it\'` would close the literal and `s' /*B*/` would end
+    # inside a string, so B would stay in the trailing run.
+    "scs-off-b-after-escaped-quote": Case(
+        "", "'x'", " RETURNING 'it\\'s'", f" /*{TAG_B}*/", f" {A}", {"?column?": "it's"}
+    ),
+    # The reverse, with the setting on (every version): `'a\'` is a whole literal, so B ends
+    # the statement and is replaced; read with backslash escapes, the text would end inside it.
+    "scs-on-b-after-backslash": Case(
+        "", "'x'", " RETURNING 'a\\'", f" /*{TAG_B}*/", f" {A}", {"?column?": "a\\"}
     ),
 }
 
@@ -151,7 +163,7 @@ def test_tag_a_is_what_the_sdk_encodes() -> None:
 def test_scope_wins_sync(database: Database, name: str) -> None:
     case = CASES[name]
     prefix = sql_part(str(uuid.uuid4()), case.head, case.body, case.returning)
-    scs = name != "standard-conforming-strings-off"
+    scs = not name.startswith("scs-off")
     with AuditConnection.connect(database.dsn, prepare_threshold=0) as conn:
         if not scs and database.pg_major >= SCS_OFF_REMOVED:
             with pytest.raises(psycopg.errors.FeatureNotSupported):
@@ -174,7 +186,7 @@ def test_scope_wins_sync(database: Database, name: str) -> None:
 def test_scope_wins_async(database: Database, name: str) -> None:
     case = CASES[name]
     prefix = sql_part(str(uuid.uuid4()), case.head, case.body, case.returning)
-    scs = name != "standard-conforming-strings-off"
+    scs = not name.startswith("scs-off")
 
     async def fetch(conn: psycopg.AsyncConnection[Any], query: str) -> list[Any]:
         cur = await conn.execute(query)
