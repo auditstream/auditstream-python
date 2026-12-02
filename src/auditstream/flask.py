@@ -194,6 +194,9 @@ def _is_exempt(app: Flask, settings: _Settings) -> bool:
     endpoint = request.endpoint
     if endpoint is None:
         return False
+    rule = request.url_rule
+    if request.method == "OPTIONS" and getattr(rule, "provide_automatic_options", False):
+        return True  # Flask answers it without the view; CORS preflights carry no credentials
     if endpoint == "static" or endpoint.endswith(".static"):
         return True
     return app.view_functions.get(endpoint) in settings.exempt

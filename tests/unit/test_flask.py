@@ -121,7 +121,8 @@ def test_required_denies_a_request_without_an_actor_before_the_view() -> None:
     assert client.get("/write", headers=as_("alice")).data == b"written"
     assert client.get("/health").json == {"id": None}
     assert client.get("/health", headers=as_("bob")).json == {"id": "bob"}
-    # Unknown URLs are denied too, as by the TypeScript middleware, before routing answers.
+    # Unknown URLs are denied too (401, not 404): the hook runs before Flask raises the
+    # routing error. A choice of this SDK, to state in docs/flask.md.
     assert client.get("/nowhere").status_code == 401
 
 
@@ -324,3 +325,22 @@ def test_teardown_functions_run_under_the_scope_on_both_paths() -> None:
     app.test_client().get("/me", headers=as_("bob"))
     assert seen == ["alice", "bob"]
     assert audit.current() is None
+
+
+def test_automatic_options_answers_need_no_actor() -> None:
+    """CORS preflights carry no credentials; Flask answers OPTIONS without running the view."""
+    app, _ = make_app(required=True)
+
+    @app.post("/write")
+    def write() -> str:
+        return "written"
+
+    @app.route("/own-options", methods=["OPTIONS"])
+    def own_options() -> str:
+        return "view"
+
+    client = app.test_client()
+    assert client.options("/write").status_code == 200
+    assert client.post("/write").status_code == 401
+    # A view that answers OPTIONS itself is not exempt.
+    assert client.options("/own-options").status_code == 401
