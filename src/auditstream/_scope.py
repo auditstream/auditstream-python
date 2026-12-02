@@ -1,0 +1,151 @@
+"""The scope API on `contextvars` (DESIGN 1.3 and 1.5): `audit.scope`, `current`, `bind` and
+`set_config_value`."""
+
+from __future__ import annotations
+
+import functools
+import inspect
+from collections.abc import Callable, Mapping
+from contextvars import ContextVar, Token
+from typing import Any, Final, ParamSpec, TypeVar, cast, final
+
+from auditstream._model import Actor, Context, Scope
+from auditstream.errors import NoActiveScopeError
+
+__all__ = ["SET_CONFIG_SQL", "Audit", "ScopeManager", "audit"]
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+_current: ContextVar[Scope | None] = ContextVar("auditstream_scope", default=None)
+
+SET_CONFIG_SQL: Final = "SELECT pg_catalog.set_config('auditstream.actor', %s, true)"
+"""Sets the actor for the current transaction only; pass `audit.set_config_value()` as its
+parameter, inside an explicit transaction. It takes precedence over the comment."""
+
+
+def _exit(scope: Scope | None, token: Token[Scope | None]) -> None:
+    if _current.get() is not scope:
+        raise RuntimeError("scopes must exit in reverse order")
+    _current.reset(token)
+
+
+def _deferred(value: object) -> bool:
+    return inspect.isawaitable(value) or inspect.isgenerator(value) or inspect.isasyncgen(value)
+
+
+def _wrap(scope: Scope | None, fn: Callable[P, R]) -> Callable[P, R]:
+    """`fn`, run under `scope` on each call (rules 1 and 2 of DESIGN 1.3)."""
+    if inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
+        raise TypeError(
+            "a scope cannot decorate a generator function: use `with` inside the generator"
+        )
+    if inspect.iscoroutinefunction(fn):
+        run = cast(Callable[P, Any], fn)
+
+        @functools.wraps(fn)
+        async def run_async(*args: P.args, **kwargs: P.kwargs) -> Any:
+            token = _current.set(scope)
+            try:
+                return await run(*args, **kwargs)
+            finally:
+                _exit(scope, token)
+
+        return cast(Callable[P, R], run_async)
+
+    @functools.wraps(fn)
+    def run_sync(*args: P.args, **kwargs: P.kwargs) -> R:
+        token = _current.set(scope)
+        try:
+            result = fn(*args, **kwargs)
+        finally:
+            _exit(scope, token)
+        if _deferred(result):
+            if inspect.iscoroutine(result) or inspect.isgenerator(result):
+                result.close()
+            raise TypeError(
+                f"{fn.__qualname__} returned {type(result).__name__}, which would run "
+                "outside the scope: use `async def`, or `with` inside the function"
+            )
+        return result
+
+    return run_sync
+
+
+@final
+class ScopeManager:
+    """An active scope for a `with` or `async with` block, or for each call of a decorated
+    function.
+
+    Work deferred past the block or the call (lazy iterators, callbacks, futures, threads) runs
+    outside the scope: use `audit.bind`, or `with` inside that work. An instance is not meant to
+    be shared between threads or tasks; the decorator form is, as each call activates anew.
+    """
+
+    __slots__ = ("_scope", "_token")
+
+    def __init__(self, scope: Scope) -> None:
+        self._scope = scope
+        self._token: Token[Scope | None] | None = None
+
+    def __enter__(self) -> Scope:
+        if self._token is not None:
+            raise RuntimeError("this scope is already active; create a new one to nest it")
+        self._token = _current.set(self._scope)
+        return self._scope
+
+    def __exit__(self, *exc_info: object) -> None:
+        token = self._token
+        if token is None:
+            raise RuntimeError("this scope is not active")
+        _exit(self._scope, token)
+        self._token = None
+
+    async def __aenter__(self) -> Scope:
+        return self.__enter__()
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        self.__exit__()
+
+    def __call__(self, fn: Callable[P, R]) -> Callable[P, R]:
+        return _wrap(self._scope, fn)
+
+
+@final
+class Audit:
+    """The scope API. Use the `audit` instance."""
+
+    __slots__ = ()
+
+    def scope(
+        self,
+        actor: Actor | Mapping[str, object],
+        *,
+        context: Context | Mapping[str, object] | None = None,
+    ) -> ScopeManager:
+        """A scope for `actor`, validated now: raises `InvalidActorError`,
+        `InvalidContextError` or `PayloadTooLargeError` here, not at the first query. A nested
+        scope replaces the outer one until it exits; it does not merge with it."""
+        return ScopeManager(Scope.build(actor, context))
+
+    def current(self) -> Scope | None:
+        """The active scope, or `None` outside any scope."""
+        return _current.get()
+
+    def bind(self, fn: Callable[P, R]) -> Callable[P, R]:
+        """`fn`, to run later (in a thread, a callback) under the scope active now, which may be
+        `None`, an explicit "no actor"."""
+        return _wrap(_current.get(), fn)
+
+    def set_config_value(self, scope: Scope | None = None) -> str:
+        """The parameter of `SET_CONFIG_SQL`: the canonical JSON of `scope`, or of the active
+        scope. Raises `NoActiveScopeError` when there is none."""
+        if scope is None:
+            scope = _current.get()
+            if scope is None:
+                raise NoActiveScopeError("set_config_value needs a scope and none is active")
+        return scope.json
+
+
+audit: Final = Audit()
+"""The entry point of the scope API."""
