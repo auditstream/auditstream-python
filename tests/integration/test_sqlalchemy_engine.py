@@ -5,7 +5,6 @@ actor is the scope active when a statement runs. The behavior of ORM and Core pa
 
 from __future__ import annotations
 
-import os
 import uuid
 from typing import Any
 
@@ -19,6 +18,8 @@ from auditstream.sqlalchemy import instrument_engine
 from tests.support import db
 from tests.support.db import Database
 from tests.support.drivers import DRIVERS, PREPARED_TAGS, engine
+
+pytestmark = pytest.mark.usefixtures("sqlalchemy_line")
 
 ALICE = {"type": "user", "id": "alice"}
 INSERT = text("INSERT INTO note (run, writer, body) VALUES (:run, :writer, 'sa')")
@@ -96,11 +97,7 @@ def test_a_cursor_factory_given_to_the_driver_is_audited(database: Database) -> 
         sa_engine.dispose()
 
 
-def test_sqlalchemy_is_on_the_line_the_run_asks_for() -> None:
-    """The gate and CI run the database tests on SQLAlchemy 2.0 and on 2.1, and set
-    `AUDITSTREAM_TEST_SQLALCHEMY` to the line each run must use."""
-    line = os.environ.get("AUDITSTREAM_TEST_SQLALCHEMY", "").strip()
-    print(f"SQLAlchemy {sqlalchemy.__version__}")
-    if line:
-        assert line in ("2.0", "2.1"), f"AUDITSTREAM_TEST_SQLALCHEMY is {line!r}"
-        assert sqlalchemy.__version__.startswith(f"{line}."), sqlalchemy.__version__
+def test_sqlalchemy_is_on_the_line_the_run_asks_for(sqlalchemy_line: str) -> None:
+    """The `sqlalchemy_line` fixture fails a run on the wrong SQLAlchemy line; every SQLAlchemy
+    database test uses it."""
+    assert sqlalchemy_line == sqlalchemy.__version__
