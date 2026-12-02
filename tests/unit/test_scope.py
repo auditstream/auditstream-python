@@ -104,8 +104,30 @@ def test_sync_function_returning_deferred_work_is_rejected(make: Any) -> None:
 
 def test_generator_functions_cannot_be_decorated() -> None:
     for fn in (_generator, _async_generator):
-        with pytest.raises(TypeError, match="inside the generator"):
+        with pytest.raises(TypeError, match="never open across a `yield`"):
             audit.scope(ALICE)(fn)
+
+
+def test_scope_inside_a_generator_must_not_stay_open_across_a_yield() -> None:
+    def rows() -> Iterator[str | None]:
+        for _ in range(2):
+            with audit.scope(BOB):  # the documented use: around the work only
+                seen = actor_id()
+            yield seen
+
+    def leaky() -> Iterator[None]:
+        with audit.scope(BOB):
+            yield
+
+    with audit.scope(ALICE):
+        assert [(row, actor_id()) for row in rows()] == [("bob", "alice")] * 2
+        # Across a `yield` the scope leaks into the consumer, which shares the generator's
+        # context: the limitation the TypeError message and the README warn about.
+        held = leaky()
+        next(held)
+        assert actor_id() == "bob"
+        held.close()
+        assert actor_id() == "alice"
 
 
 # Rule 2: decorator on an async def; tasks are isolated.

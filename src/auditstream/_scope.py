@@ -37,8 +37,11 @@ def _deferred(value: object) -> bool:
 def _wrap(scope: Scope | None, fn: Callable[P, R]) -> Callable[P, R]:
     """`fn`, run under `scope` on each call (rules 1 and 2 of DESIGN 1.3)."""
     if inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
+        # A generator runs in its consumer's context (no per-generator context before PEP 568):
+        # a scope held open across a `yield` would set the consumer's actor.
         raise TypeError(
-            "a scope cannot decorate a generator function: use `with` inside the generator"
+            "a scope cannot decorate a generator function: use `with` inside the generator, "
+            "around the work only, never open across a `yield`"
         )
     if inspect.iscoroutinefunction(fn):
         run = cast(Callable[P, Any], fn)
@@ -78,8 +81,12 @@ class ScopeManager:
     function.
 
     Work deferred past the block or the call (lazy iterators, callbacks, futures, threads) runs
-    outside the scope: use `audit.bind`, or `with` inside that work. An instance is not meant to
-    be shared between threads or tasks; the decorator form is, as each call activates anew.
+    outside the scope: use `audit.bind`, or `with` inside that work. Inside a generator (sync or
+    async), never keep a scope open across a `yield`: the generator shares its consumer's
+    context, so the consumer's statements would carry the generator's actor. An instance is not
+    meant to be shared between threads or tasks, nor entered again while one of its decorated
+    calls runs (rule 4 compares by identity); the decorator form is safe across threads, as each
+    call activates anew.
     """
 
     __slots__ = ("_scope", "_token")
@@ -107,6 +114,7 @@ class ScopeManager:
     async def __aexit__(self, *exc_info: object) -> None:
         self.__exit__()
 
+    # One signature covers sync and async functions: for an `async def`, R is its coroutine type.
     def __call__(self, fn: Callable[P, R]) -> Callable[P, R]:
         return _wrap(self._scope, fn)
 
