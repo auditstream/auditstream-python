@@ -61,6 +61,7 @@ class Case(NamedTuple):
     trailing: str
     sent: str
     returned: dict[str, Any]
+    may_keep: str | None = None  # another `sent` the spec allows
 
 
 CASES: dict[str, Case] = {
@@ -106,8 +107,16 @@ CASES: dict[str, Case] = {
     "malformed-key": Case("", "'x'", "", " /*auditstream='!!!'*/", f" {A}", {}),
     # A's tag is not the final comment, so it moves to the end.
     "a-then-line-comment": Case("", "'x'", "", f" {A} -- x", f" -- x\n{A}", {}),
+    # spec/transport.md, "Statements that already carry a tag": pairs outside the 4,096-character
+    # tail MAY stay, since readers never extract them. The SDK removes them; both are accepted.
     "b-before-the-window": Case(
-        "", "'x'", "", f" /*{TAG_B}*/" + " " * 5000, " " * 5000 + f" {A}", {}
+        "",
+        "'x'",
+        "",
+        f" /*{TAG_B}*/" + " " * 5000,
+        " " * 5000 + f" {A}",
+        {},
+        may_keep=f" /*{TAG_B}*/" + " " * 5000 + f" {A}",
     ),
     "b-in-a-long-statement": Case(
         f" /*{TAG_B}*/",
@@ -138,6 +147,11 @@ CASES: dict[str, Case] = {
         "", "'x'", " RETURNING 'a\\'", f" /*{TAG_B}*/", f" {A}", {"?column?": "a\\"}
     ),
 }
+
+
+def allowed(prefix: str, case: Case) -> list[list[str]]:
+    """The texts the server may receive for `case`, as `sent_query` lists."""
+    return [[prefix + sent] for sent in (case.sent, case.may_keep) if sent is not None]
 
 
 def sql_part(run: str, head: str, body: str, returning: str) -> str:
@@ -175,7 +189,7 @@ def test_scope_wins_sync(database: Database, name: str) -> None:
         with audit.scope(ALICE):
             cur = conn.execute(prefix + case.trailing)
         row = returned_row(cur, cur.fetchone()) if case.returning else {}
-        assert db.sent_queries(conn) == [prefix + case.sent]
+        assert db.sent_queries(conn) in allowed(prefix, case)
         assert recorded(conn) == [(ALICE, "comment")]
         assert {key: row[key] for key in case.returned} == case.returned
         assert conn.execute(PREPARED_TAGS).fetchone() == (0,)
@@ -213,7 +227,7 @@ def test_scope_wins_async(database: Database, name: str) -> None:
                 "SELECT actor, actor_source FROM auditstream.changes"
                 " WHERE xact_id = pg_current_xact_id() ORDER BY id",
             )
-            assert [r[0] for r in sent] == [prefix + case.sent]
+            assert [r[0] for r in sent] in allowed(prefix, case)
             assert [tuple(r) for r in changes] == [(ALICE, "comment")]
             assert {key: row[key] for key in case.returned} == case.returned
             assert await fetch(conn, PREPARED_TAGS) == [(0,)]
@@ -261,9 +275,10 @@ _RETURNING = st.one_of(
     _BAIT.map(lambda text: ' RETURNING id AS "c' + text.replace('"', "") + '"'),
     st.just(" RETURNING *"),
 )
+KEY = "auditstream="
 #: Pairs other than `auditstream`, which the SDK must keep (spec/transport.md).
 KEPT = [TRACEPARENT, "route='O\\'Reilly'", "route='x,auditstream='"]
-_PAIR = st.sampled_from([TAG_A, TAG_B, "auditstream='!!!'", *KEPT])
+_PAIR = st.sampled_from([TAG_A, TAG_B, KEY + "'!!!'", *KEPT])
 _COMMENT = st.one_of(
     st.lists(_PAIR, min_size=1, max_size=3).map(lambda pairs: "/*" + ",".join(pairs) + "*/"),
     st.sampled_from(["/**/", f"/* outer /*{TAG_B}*/ */", f"/*note: {TAG_B}*/"]),
@@ -273,20 +288,29 @@ _BLANK = st.sampled_from(["", " ", "\n", "\t", ";", " ;\n"])
 
 
 @st.composite
-def adversarial(draw: st.DrawFn, run: str) -> tuple[str, str, str]:
-    """`(prefix, trailing, value)`: the SQL part the SDK must send byte for byte, the comment
-    run after it, and the `body` value its literals spell."""
+def adversarial(draw: st.DrawFn, run: str) -> tuple[str, str, str, int]:
+    """`(prefix, trailing, value, b_may_stay)`: the SQL part the SDK must send byte for byte,
+    the comment run after it, the `body` value its literals spell, and how many of B's tags in
+    the run may stay: those in `--` comments and in comments that are not sqlcommenter
+    comments (spec/transport.md, "Statements that already carry a tag")."""
     head = draw(st.sampled_from(["", f" /*{TAG_B}*/"]))
     literals = draw(st.lists(_LITERAL, min_size=1, max_size=3))
     body = " || ".join(sql for sql, _ in literals)
     prefix = sql_part(run, head, body, draw(_RETURNING))
     trailing = ""
+    b_may_stay = 0
     for comment in draw(st.lists(_COMMENT, max_size=4)):
         trailing += draw(_BLANK) + comment
+        if not comment.startswith("/*" + KEY) and not any(
+            comment.startswith("/*" + pair) for pair in KEPT
+        ):
+            b_may_stay += comment.count(TAG_B)
     trailing += draw(_BLANK)
     if draw(st.booleans()):
-        trailing += " -- " + draw(_BAIT).replace("\n", "")
-    return prefix, trailing, "".join(value for _, value in literals)
+        line = " -- " + draw(_BAIT).replace("\n", "")
+        trailing += line
+        b_may_stay += line.count(TAG_B)
+    return prefix, trailing, "".join(value for _, value in literals), b_may_stay
 
 
 def test_generated_statements_record_the_scope(database: Database) -> None:
@@ -299,8 +323,8 @@ def test_generated_statements_record_the_scope(database: Database) -> None:
             suppress_health_check=[HealthCheck.too_slow],
         )
         @given(adversarial(run))
-        def send(statement: tuple[str, str, str]) -> None:
-            prefix, trailing, value = statement
+        def send(statement: tuple[str, str, str, int]) -> None:
+            prefix, trailing, value, b_may_stay = statement
             try:
                 with audit.scope(ALICE):
                     conn.execute(prefix + trailing)
@@ -309,8 +333,14 @@ def test_generated_statements_record_the_scope(database: Database) -> None:
                 # Unchanged is allowed when the final comment already carries A's tag
                 # (spec/transport.md); the engine's record below says whether it does.
                 assert sent == prefix + trailing or sent.endswith(A)
+                run_sent = sent[len(prefix) :]  # the whole run is inside the 4,096-character tail
                 for pair in KEPT:
-                    assert sent[len(prefix) :].count(pair) == trailing.count(pair)
+                    assert run_sent.count(pair) == trailing.count(pair)
+                # Exactly one auditstream key remains: A's, and no B, malformed or duplicate
+                # pair outside the comments that may keep their text.
+                assert run_sent.count(TAG_A) == 1
+                assert run_sent.count(TAG_B) <= b_may_stay
+                assert KEY + "'!!!'" not in run_sent
                 assert recorded(conn) == [(ALICE, "comment")]
                 assert conn.execute("SELECT body FROM note WHERE run = %s", (run,)).fetchall() == [
                     (value,)
