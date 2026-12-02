@@ -18,11 +18,11 @@ with audit.scope({"type": "user", "id": "usr_42"}, context={"requestId": "req_1"
     ...  # statements sent here carry this actor; nested scopes replace it until they exit
 ```
 
-`audit.scope` is also an `async with` block and a decorator for plain and `async def` functions.
-Work deferred past the block or the call (threads, callbacks, futures, lazy iterators) runs
-outside the scope: wrap it with `audit.bind(fn)`, which runs `fn` under the scope active now, or
-open a scope inside it. `audit.set_config_value()` is the parameter of `SET_CONFIG_SQL`, which
-sets the actor for the current transaction only, ahead of the comment.
+`audit.scope` is also an `async with` block and a decorator. Work deferred past the block runs
+outside the scope: wrap it with `audit.bind(fn)`. Inside a generator, open the scope around the
+work only, never across a `yield`, or the consumer gets its actor. `audit.set_config_value()` is
+the parameter of `SET_CONFIG_SQL`, which works only inside an explicit transaction and wins over
+the comment. `SET LOCAL` with a literal is not offered: no actor JSON is ever quoted by hand.
 
 ## License
 
