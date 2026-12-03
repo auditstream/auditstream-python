@@ -176,12 +176,14 @@ def _audited(base: type[extensions.cursor]) -> type[extensions.cursor]:
         raise TypeError(f"{base.__name__} is not a psycopg2 cursor class")
     if base is extensions.cursor:
         return AuditCursor
-    return type(f"Audit{base.__name__}", (AuditCursor, base), {})
+    return type(f"Audit{base.__name__}", (base, AuditCursor), {})
 
 
 def audited_cursor_class(base: type[CursorT]) -> type[CursorT]:
     """The audited subclass of the psycopg2 cursor class `base`, created once per class; an
-    audited class is returned as it is."""
+    audited class is returned as it is. `AuditCursor` comes right above psycopg2's own cursor
+    in the MRO: the methods of `base` run first, so a comment they append stays before the
+    actor tag."""
     return cast(type[CursorT], _audited(cast(Any, base)))
 
 

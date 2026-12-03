@@ -147,7 +147,9 @@ def test_instrument_an_existing_connection_and_a_pool(database: Database) -> Non
     run = str(uuid.uuid4())
     with psycopg.connect(database.dsn, cursor_factory=ClientCursor) as conn:
         assert instrument(instrument(conn)) is conn
-        assert conn.cursor_factory.__mro__[1:3] == (AuditCursorMixin, ClientCursor)
+        mro = conn.cursor_factory.__mro__
+        assert mro[1] is ClientCursor
+        assert mro[mro.index(AuditCursorMixin) + 1] is psycopg.Cursor
         assert not isinstance(conn.cursor(name="server"), AuditCursorMixin)  # documented
         conn.rollback()
     for pool in (

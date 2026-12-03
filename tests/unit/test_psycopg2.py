@@ -21,7 +21,10 @@ def test_audited_cursor_classes_are_created_once_per_base() -> None:
     assert audited_cursor_class(extensions.cursor) is AuditCursor
     for base in (extras.DictCursor, extras.NamedTupleCursor, MyCursor):
         audited: Any = audited_cursor_class(base)
-        assert audited.__mro__[1:3] == (AuditCursor, base)
+        # AuditCursor sits right above psycopg2's own cursor: every class of `base` runs first.
+        mixin_at = audited.__mro__.index(AuditCursor)
+        assert audited.__mro__[1:mixin_at] == base.__mro__[: base.__mro__.index(extensions.cursor)]
+        assert audited.__mro__[mixin_at + 1] is extensions.cursor
         assert audited_cursor_class(base) is audited
         assert audited_cursor_class(audited) is audited
 
