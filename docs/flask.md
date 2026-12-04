@@ -92,9 +92,24 @@ A request context pushed by hand (`app.test_request_context()`, or one pushed in
 gets its own scope, reset when the context is popped, after its `teardown_request` functions and
 the `teardown_appcontext` functions of the app context it pushed, so they run under it as on a
 served request. If an application teardown function raises, Flask stops the teardown and that
-reset does not run. A copy made with `copy_current_request_context` opens no scope and never
-resets the scope of the context it copies: the function runs under the scope current where it is
-called, so wrap it with `audit.bind` to hand it to another thread.
+reset does not run.
+
+A copy made with `copy_current_request_context` does not carry the scope. It opens no scope and
+never resets the scope of the context it copies: the function sees `flask.request`, but runs
+under the scope current where it is called. A new thread or greenlet starts with no scope, so
+its writes carry no actor. Bind the function inside the request, then copy it:
+
+```python
+from threading import Thread
+
+import gevent
+from flask import copy_current_request_context
+
+from auditstream import audit
+
+Thread(target=copy_current_request_context(audit.bind(send_receipt))).start()
+gevent.spawn(copy_current_request_context(audit.bind(send_receipt)))
+```
 
 Work that outlives the request's code runs under the scope current where it runs (see
 [Threads and pools](sqlalchemy.md#threads-and-pools)):

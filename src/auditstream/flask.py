@@ -21,6 +21,11 @@ actor, the resolver is called again just before the view (the extension wraps
 `required` check is made there. Initialize the extension after the authentication extensions
 whose user the resolver reads.
 
+`copy_current_request_context` does not carry the scope: a copied function sees the request but
+runs under the scope current where it is called, none in a new thread or greenlet. Bind it first:
+`Thread(target=copy_current_request_context(audit.bind(fn)))`,
+`gevent.spawn(copy_current_request_context(audit.bind(fn)))`.
+
 With Flask-SQLAlchemy, `Auditstream(app, actor=..., sqlalchemy=db)` after `db.init_app(app)`
 instruments every engine of `db` for the app (`auditstream.sqlalchemy.instrument_engine`). Async
 views run through asgiref, which copies the request's context, so they see its scope.
