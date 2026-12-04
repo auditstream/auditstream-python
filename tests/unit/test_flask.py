@@ -615,3 +615,43 @@ def test_f036_a_copied_nested_context_called_in_the_same_thread_keeps_the_nested
 
     got = app.test_client().get("/nested-sync", headers=as_("alice"))
     assert got.json == {"inside_nested": "mallory", "after": "alice"}
+
+
+def test_teardown_appcontext_runs_under_the_scope_on_both_paths() -> None:
+    """F-040: on the middleware path, `teardown_appcontext` functions see the request's actor;
+    on a request context pushed by hand, the extension resets the scope in `teardown_request`,
+    before Flask pops the app context, so a `teardown_appcontext` function that writes (commits
+    a session, say) writes without an actor. Fails on the base for the hand-pushed path."""
+    seen: list[tuple[str, str | None]] = []
+    app = Flask(__name__)
+    app.add_url_rule("/me", "me", lambda: {"id": current_id()})
+
+    @app.teardown_appcontext
+    def record(_error: BaseException | None) -> None:
+        seen.append(("teardown_appcontext", current_id()))
+
+    Auditstream(app, actor=header_actor)
+    app.test_client().get("/me", headers=as_("bob"))
+    with app.test_request_context("/me", headers=as_("alice")):
+        app.preprocess_request()
+        assert current_id() == "alice"
+    assert seen == [("teardown_appcontext", "bob"), ("teardown_appcontext", "alice")]
+    assert audit.current() is None
+
+
+def test_a_context_of_another_app_pushed_inside_a_request_resets_after_its_app_teardown() -> None:
+    """F-040, the nested variant: a context of another app pushes its own app context, whose
+    `teardown_appcontext` functions run under its scope; the request then keeps its actor."""
+    outer, _ = make_app()
+    inner, _ = make_app()
+    seen: list[str | None] = []
+    inner.teardown_appcontext(lambda _error: seen.append(current_id()))
+
+    @outer.get("/nested-app")
+    def nested() -> dict[str, Any]:
+        with inner.test_request_context("/me", headers=as_("mallory")):
+            inner.preprocess_request()
+        return {"after": current_id()}
+
+    got = outer.test_client().get("/nested-app", headers=as_("alice"))
+    assert (got.json, seen) == ({"after": "alice"}, ["mallory"])
