@@ -465,3 +465,20 @@ def test_typed_constructors_keep_on_behalf_of_tenant_and_extra(kind: str) -> Non
     decoded = decode_sql("SELECT 1 " + Scope.build(actor).comment)
     assert decoded.actor_source == "comment"
     assert decoded.actor == expected
+
+
+# transport.encode (F-067)
+
+
+def test_encode_carries_the_context() -> None:
+    # F-067: DESIGN 1.6, encode(actor, context) is the value of the comment, context included.
+    actor = Actor.user("usr_1")
+    context = Context(request_id="req_1", source="api", extra={"k": "v"})
+    encoded = encode(actor, context)
+    assert encoded == Scope.build(actor, context).encoded
+    assert encoded != encode(actor)
+    assert encode(actor, None) == encode(actor)
+    decoded = decode_sql(f"SELECT 1 /*auditstream='{encoded}'*/")
+    assert decoded.actor_source == "comment"
+    assert decoded.actor == {"type": "user", "id": "usr_1"}
+    assert decoded.context == {"requestId": "req_1", "source": "api", "k": "v"}
