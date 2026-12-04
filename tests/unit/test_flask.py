@@ -7,17 +7,27 @@ from __future__ import annotations
 import asyncio
 import functools
 import io
+import threading
 from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from flask import Blueprint, Flask, Request, request, send_file, stream_with_context
+from flask import (
+    Blueprint,
+    Flask,
+    Request,
+    copy_current_request_context,
+    request,
+    send_file,
+    stream_with_context,
+)
 from flask_sqlalchemy import SQLAlchemy
 from werkzeug.exceptions import Unauthorized
 from werkzeug.test import EnvironBuilder
 from werkzeug.wsgi import FileWrapper
 
 from auditstream import Context, InvalidActorError, Scope, UnsupportedDriverError, audit
+from auditstream._scope import _current
 from auditstream.flask import ActorRequiredError, Auditstream
 
 ACTOR = "X-Test-Actor"
@@ -525,3 +535,83 @@ def test_sqlalchemy_engines_on_another_driver_are_refused() -> None:
     with pytest.raises(UnsupportedDriverError, match="sqlite"):
         Auditstream(app, actor=header_actor, sqlalchemy=db)
     assert "auditstream" not in app.extensions
+
+
+# F-036 (audit proof): a copy of a hand-pushed request context, made with Flask's public
+# `copy_current_request_context`, shares the request object with the context it copies.
+
+
+def test_f036_a_copied_nested_context_run_in_a_thread_keeps_the_request_actor() -> None:
+
+    app, _ = make_app()
+    errors: list[str] = []
+    in_thread: list[str | None] = []
+
+    @app.get("/nested-thread")
+    def nested() -> dict[str, Any]:
+        before = current_id()
+        with app.test_request_context("/me", headers=as_("mallory")):
+            app.preprocess_request()
+            inside = current_id()
+
+            def work() -> None:
+                in_thread.append(current_id())
+
+            task = copy_current_request_context(audit.bind(work))
+
+            def run() -> None:
+                try:
+                    task()
+                except Exception as error:  # recorded for the assertion
+                    errors.append(type(error).__name__)
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            thread.join()
+        return {"ids": [before, inside, current_id()]}
+
+    got = app.test_client().get("/nested-thread", headers=as_("alice"))
+    assert (got.json, in_thread, errors) == (
+        {"ids": ["alice", "mallory", "alice"]},
+        ["mallory"],
+        [],
+    )
+
+
+def test_f036_a_copied_top_level_context_run_in_a_thread_leaks_no_scope() -> None:
+
+    app, _ = make_app()
+    errors: list[str] = []
+    with app.test_request_context("/me", headers=as_("alice")):
+        app.preprocess_request()
+        task = copy_current_request_context(audit.bind(lambda: None))
+
+        def run() -> None:
+            try:
+                task()
+            except Exception as error:  # recorded for the assertion
+                errors.append(type(error).__name__)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join()
+    leaked = current_id()
+    if audit.current() is not None:  # do not leak into the next tests of this process
+        _current.set(None)
+    assert (leaked, errors) == (None, [])
+
+
+def test_f036_a_copied_nested_context_called_in_the_same_thread_keeps_the_nested_actor() -> None:
+
+    app, _ = make_app()
+
+    @app.get("/nested-sync")
+    def nested() -> dict[str, Any]:
+        with app.test_request_context("/me", headers=as_("mallory")):
+            app.preprocess_request()
+            copy_current_request_context(lambda: None)()
+            inside = current_id()
+        return {"inside_nested": inside, "after": current_id()}
+
+    got = app.test_client().get("/nested-sync", headers=as_("alice"))
+    assert got.json == {"inside_nested": "mallory", "after": "alice"}

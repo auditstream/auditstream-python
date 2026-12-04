@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, TypeVar, final
 
 from flask import Blueprint, Flask, Request, current_app, request, request_started
+from flask.ctx import RequestContext
 from flask.globals import request_ctx
 from werkzeug.exceptions import Unauthorized
 
@@ -295,14 +296,22 @@ def _open_scope() -> None:
         return
     # A request context pushed by hand (a test_request_context, or one inside a request): its
     # scope, or its lack of one, is reset by its teardown, as it would outlive it in the
-    # caller's context. The token goes on the request object, which nested contexts never share.
+    # caller's context. The token goes on the `RequestContext` object, not on the request, which
+    # its copies (`copy_current_request_context`) share: only the context that set it resets it.
     # The hook may run twice (preprocess_request called again): the first token is kept, so
     # teardown restores what was there before the context. If an application teardown function
     # raises before this one runs (it runs last), Flask stops its teardown and the scope stays.
     scope = None if actor is None else _build(settings, actor)
     token = _current.set(scope)
-    if getattr(request, _TOKEN, None) is None:
-        setattr(request, _TOKEN, token)
+    ctx = _request_context()
+    if getattr(ctx, _TOKEN, None) is None:
+        setattr(ctx, _TOKEN, token)
+
+
+def _request_context() -> RequestContext:
+    # The object behind Flask's proxy (typed as the context itself), the same in every function
+    # of one context and distinct for each of its copies.
+    return request_ctx._get_current_object()  # type: ignore[attr-defined,no-any-return]
 
 
 def _build(settings: _Settings, actor: Actor | Mapping[str, object]) -> Scope:
@@ -311,9 +320,10 @@ def _build(settings: _Settings, actor: Actor | Mapping[str, object]) -> Scope:
 
 
 def _close_manual_scope(_error: BaseException | None) -> None:
-    token: contextvars.Token[Scope | None] | None = getattr(request, _TOKEN, None)
+    ctx = _request_context()
+    token: contextvars.Token[Scope | None] | None = getattr(ctx, _TOKEN, None)
     if token is not None:
-        delattr(request, _TOKEN)
+        delattr(ctx, _TOKEN)
         _current.reset(token)
 
 
