@@ -1,7 +1,11 @@
-"""F-009 (item 308-27): `SET_CONFIG_SQL` fixes the actor for the rest of the transaction. The
-engine reads `auditstream.actor` before the comment (spec/transport.md "Resolution precedence"),
-so a nested scope, or another thread on a shared psycopg2 connection, records the actor that
-`SET_CONFIG_SQL` set until the transaction ends; the next transaction is tagged again."""
+"""F-009 (item 308-27): `SET_CONFIG_SQL` fixes the actor until the transaction ends or a savepoint
+rollback undoes it. The engine reads `auditstream.actor` before the comment (spec/transport.md
+"Resolution precedence"), so a nested scope, or another thread on a shared psycopg2 connection,
+records the actor that `SET_CONFIG_SQL` set; the next transaction is tagged again.
+
+The plan's proof test asserted the README's old promise, ("billing", "comment"), which the spec
+rules out; these tests pin the spec's rule, and tests/unit/test_set_config_docs_f009.py is the
+one that fails before the fix."""
 
 from __future__ import annotations
 
@@ -59,9 +63,23 @@ def test_f009_set_config_overrides_a_nested_scope_until_the_transaction_ends(con
     assert recorded(conn) == [("billing", "comment")]
 
 
+def test_f009_a_savepoint_rollback_undoes_set_config(conn: Any) -> None:
+    run = str(uuid.uuid4())
+    cur = conn.cursor()
+    with audit.scope(ALICE):
+        cur.execute("SAVEPOINT f009")
+        cur.execute(SET_CONFIG_SQL, (audit.set_config_value(),))
+        cur.execute("ROLLBACK TO SAVEPOINT f009")
+        with audit.scope(BILLING):
+            cur.execute(INSERT, (run, "billing"))
+    assert recorded(conn) == [("billing", "comment")]
+
+
 def test_f009_set_config_overrides_another_thread_on_a_shared_psycopg2_connection(
     database: Database,
 ) -> None:
+    """One thread after the other on one connection: each thread has its own context (no
+    concurrency is tested here), and the second records the first one's actor."""
     conn = apsycopg2.connect(database.dsn)  # psycopg2 connections are thread-safe
     try:
         run = str(uuid.uuid4())
