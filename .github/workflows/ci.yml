@@ -57,7 +57,7 @@ jobs:
       - run: uv run --no-sync python -m pytest tests/unit
 
   database:
-    name: database (PostgreSQL ${{ matrix.pg }}, ${{ matrix.pooler }}, Python ${{ matrix.python }}, SQLAlchemy ${{ matrix.sqlalchemy }}${{ matrix.inherit == '1' && ', thread_inherit_context' || '' }})
+    name: database (PostgreSQL ${{ matrix.pg }}, ${{ matrix.pooler }}, Python ${{ matrix.python }}, SQLAlchemy ${{ matrix.sqlalchemy }}${{ matrix.inherit == '1' && ', thread_inherit_context' || '' }}${{ matrix.minimum == '1' && ', minimum versions' || '' }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -88,6 +88,13 @@ jobs:
             pg: "15"
             pooler: "none"
             sqlalchemy: "2.1"
+          # The lowest versions the extras declare (F-031, F-043), on the lowest Python:
+          # scripts/ci/minimum-versions.txt, installed over the lock file.
+          - python: "3.11"
+            pg: "19"
+            pooler: "none"
+            sqlalchemy: "2.0"
+            minimum: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,8 +102,12 @@ jobs:
       - run: scripts/ci/install-uv.sh
       - run: uv sync --locked --all-extras --group dev --python "${{ matrix.python }}"
       # The lock file has the latest SQLAlchemy 2.1; the 2.0 jobs install the latest 2.0 over it.
-      - if: matrix.sqlalchemy == '2.0'
+      - if: matrix.sqlalchemy == '2.0' && matrix.minimum != '1'
         run: uv pip install --python .venv/bin/python "sqlalchemy>=2.0,<2.1"
+      - if: matrix.minimum == '1'
+        run: |
+          uv pip install --python .venv/bin/python -r scripts/ci/minimum-versions.txt
+          uv run --no-sync python -m pytest tests/unit
       - name: Fetch the specification that conformance.json pins
         env:
           GH_TOKEN: ${{ github.token }}
