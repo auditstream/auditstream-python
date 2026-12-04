@@ -5,6 +5,8 @@ on:
   push:
     branches:
       - main
+  # release.yml runs this whole workflow on the tagged commit before it builds (F-056).
+  workflow_call:
 
 permissions: {}
 
@@ -13,7 +15,6 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  UV_VERSION: "0.13.12"
   # The engine CLI that installs the capture SQL in the database tests. The Flask-Migrate test
   # runs `init --migrations alembic`, which the CLI has since 0.2.7.
   AUDITSTREAM_ENGINE_VERSION: "0.2.8"
@@ -28,7 +29,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: pipx install "uv==$UV_VERSION"
+      - run: scripts/ci/install-uv.sh
       - run: uv sync --locked --all-extras --group dev --python 3.14
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ruff format --check .
@@ -51,7 +52,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: pipx install "uv==$UV_VERSION"
+      - run: scripts/ci/install-uv.sh
       - run: uv sync --locked --all-extras --group dev --python "${{ matrix.python }}"
       - run: uv run --no-sync python -m pytest tests/unit
 
@@ -91,7 +92,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: pipx install "uv==$UV_VERSION"
+      - run: scripts/ci/install-uv.sh
       - run: uv sync --locked --all-extras --group dev --python "${{ matrix.python }}"
       # The lock file has the latest SQLAlchemy 2.1; the 2.0 jobs install the latest 2.0 over it.
       - if: matrix.sqlalchemy == '2.0'
@@ -159,8 +160,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: pipx install "uv==$UV_VERSION"
-      - run: uv build --out-dir "$RUNNER_TEMP/dist"
+      - run: scripts/ci/install-uv.sh
+      - run: |
+          uv build --build-constraints scripts/ci/build-constraints.txt --require-hashes \
+            --out-dir "$RUNNER_TEMP/dist"
       - name: Install the bare wheel in a clean venv, check the core, then add its extras
         run: |
           set -euo pipefail
@@ -191,3 +194,13 @@ jobs:
             env -u PYTHONPATH PYTHONSAFEPATH=1 "$RUNNER_TEMP/venv-$python/bin/python" -m pytest \
               -p no:cacheprovider -q --rootdir "$run" -o addopts="" smoke_tests
           done
+      # F-059: the tests need the repository, so the sdist leaves them out (pyproject.toml).
+      - run: python3 scripts/ci/check_sdist.py "$RUNNER_TEMP"/dist/*.tar.gz
+      # On a release tag (release.yml calls this workflow), the files tested above are the ones
+      # published: the release builds nothing itself.
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error

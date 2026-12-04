@@ -1,7 +1,9 @@
 name: Release
 
 # A tag v<version> publishes that version to PyPI with trusted publishing (OIDC): PyPI trusts
-# this workflow and the `pypi` environment, so no token exists anywhere.
+# this workflow and the `pypi` environment, so no token exists anywhere. Nothing is published
+# before the full CI of the tagged commit passed and the commit is on main (F-056), and what is
+# published is the wheel and sdist that ci.yml built and tested.
 on:
   push:
     tags:
@@ -9,11 +11,15 @@ on:
 
 permissions: {}
 
-env:
-  UV_VERSION: "0.13.12"
-
 jobs:
-  build:
+  ci:
+    # Every job of ci.yml on the tagged commit: lint, unit, every database leg with its
+    # conformance and prepared-statement checks, and the wheel and sdist tests.
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  verify:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -22,35 +28,36 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: pipx install "uv==$UV_VERSION"
+          # The history of main, for the check below.
+          fetch-depth: 0
+      - name: The tagged commit is on main
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
+            { echo "the tagged commit $GITHUB_SHA is not on main"; exit 1; }
       - name: The tag matches the version of pyproject.toml
         env:
           TAG: ${{ github.ref_name }}
         run: |
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
           [ "$TAG" = "v$version" ] || { echo "tag $TAG, pyproject.toml version $version"; exit 1; }
-      - run: uv sync --locked --all-extras --group dev --python 3.14
-      - run: uv run --no-sync python -m pytest tests/unit
-      - run: uv build --out-dir dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dist
-          path: dist/
-          if-no-files-found: error
 
   publish:
-    needs: build
+    # The wheel and sdist that the wheel job of ci.yml built and tested, uploaded as `dist`. No
+    # `if:` here: publish runs only when ci and verify both passed.
+    needs: [ci, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
       name: pypi
       url: https://pypi.org/project/auditstream/
     permissions:
+      # The trusted-publishing credential, and the PEP 740 attestations the action makes.
       id-token: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dist
           path: dist/
-      - run: pipx install "uv==$UV_VERSION"
-      - run: uv publish --trusted-publishing always dist/*
+      # Pinned by commit, like every action here (F-058). The pin covers the action's code only:
+      # it is a container action, and the image it runs is pulled at run time, not by digest.
+      - uses: pypa/gh-action-pypi-publish@76f52bc884231f62b9a034ebfe128415bbaabdfc # v1.12.4
