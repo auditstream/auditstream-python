@@ -54,3 +54,6 @@ curl -X POST localhost:5000/orders -H "Authorization: Bearer alice-token" \
 curl -X POST localhost:5000/orders/1/paid -H "Authorization: Bearer bob-token"
 curl localhost:5000/orders/1/history -H "Authorization: Bearer bob-token"
 ```
+
+The history endpoint has no access check, like the rest of this example: any token reads every
+writer's actor. A real application authorizes the caller for the order first.

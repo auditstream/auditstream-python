@@ -92,6 +92,9 @@ def create_app() -> Flask:
 
     @app.get("/orders/<int:order_id>/history")
     def history(order_id: int) -> list[Any]:
+        # Needs an access check in a real application: this returns every writer's actor,
+        # onBehalfOf included, to any caller with a token. Authorize the caller for the order
+        # (its owner, an auditor role) before reading auditstream.changes.
         rows = db.session.execute(
             text(
                 "SELECT op, actor_source, actor FROM auditstream.changes"
