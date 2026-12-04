@@ -274,6 +274,20 @@ def test_retag_removes_invalid_duplicate_and_earlier_keys(sql: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "after", ["/*free text*/", "/**/", "/* note */;", "\n/* note */;", TP], ids=repr
+)
+def test_retag_replaces_the_scope_tag_when_another_comment_follows(after: str) -> None:
+    # The scope's own tag may go out unchanged only as the final comment of the run: readers
+    # extract `after` here and would record no actor (spec/transport.md, "Statements that
+    # already carry a tag"). Inside scope A, only the last-element guard of `retag_sql`
+    # decides this case (F-003).
+    sql = f"SELECT 1 {A.comment} {after}"
+    out = check_retagged(sql, A)
+    assert out != sql
+    assert out.endswith(A.comment)
+
+
+@pytest.mark.parametrize(
     "sql",
     [
         f"SELECT 1 /* auditstream='{ENC_A}' */",

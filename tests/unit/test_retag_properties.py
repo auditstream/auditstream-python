@@ -9,7 +9,7 @@ string and comment closes), so its trailing run is what PostgreSQL's lexer sees.
 
 from __future__ import annotations
 
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from auditstream import Scope
@@ -147,6 +147,8 @@ def test_retag_postcondition(statement: tuple[str, str], scope: Scope) -> None:
 
 @PROPERTIES
 @given(statements(), st.sampled_from([A, B]))
+# The scope's tag followed by another comment: the last-element guard of `retag_sql` (F-003).
+@example(("SELECT 1", f"SELECT 1 /*{TAG_A}*/ /*free text*/"), A)
 def test_retag_sends_unchanged_only_what_readers_record_for_the_scope(
     statement: tuple[str, str], scope: Scope
 ) -> None:
