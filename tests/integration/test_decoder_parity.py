@@ -91,6 +91,20 @@ CASES = {
     "scale-overflow": number("1e-16384"),
     "huge-exponent": number("1e1073741823"),
     "negative-zero": number("-0.0"),
+    # F-072: the numeric limits, sign, point and zero.
+    "f072-10e131071": number("10e131071"),
+    "f072-neg-1e131071": number("-1e131071"),
+    "f072-1.5e131070": number("1.5e131070"),
+    "f072-0.01e131072": number("0.01e131072"),
+    "f072-1.5e-16382": number("1.5e-16382"),
+    "f072-1.5e-16383": number("1.5e-16383"),
+    "f072-lone-low-surrogate": payload('{"type":"user","id":"\\udfff"}'),
+    "f072-two-on-behalf-of": payload(
+        '{"type":"ai_agent","id":"a","onBehalfOf":{"type":"ai_agent","id":"b",'
+        '"onBehalfOf":{"type":"user","id":"u"}}}'
+    ),
+    "f072-not-ending-with-comment": f"{INSERT} -- /*auditstream='{USR_42}'ab",
+    "f072-last-slash-not-opening": f"{INSERT} /* c /xauditstream='{USR_42}'*/",
     # The checks of the reader.
     "empty-context": payload('{"type":"user","id":"u","context":{}}'),
     "null-context": payload('{"type":"user","id":"u","context":null}'),
