@@ -110,6 +110,8 @@ the same bytes for the same actor. This is stricter than `spec/transport.md`, wh
 JSON value in an unknown key and which the TypeScript SDK follows: send a fraction or a 64-bit
 identifier as a string (`"0.93"`, `"9007199254740993"`). `true` and `false` are not numbers and
 stay as they are. Values nested more than 256 levels deep raise `PayloadTooLargeError`.
+Unknown keys are written after the known ones, sorted by UTF-16 code units, and the keys of nested
+objects too, so equal actors always get the same tag.
 
 ### What the tag reveals
 

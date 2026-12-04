@@ -121,8 +121,15 @@ def _key(key: object, where: str, error: _ErrorClass) -> str:
     return str.__str__(key)
 
 
+def _utf16(key: str) -> bytes:
+    """The sort key of unknown keys: UTF-16 code units (DESIGN 9.4), not JavaScript's
+    integer-like keys first (`spec/transport.md`, "Canonical JSON and base64url encoding")."""
+    return key.encode("utf-16-be")
+
+
 def _json_value(value: object, where: str, error: _ErrorClass, depth: int = 0) -> JSONValue:
-    """A validated, normalized copy of a JSON value: plain `dict`, `list`, `str` and `int`."""
+    """A validated, normalized copy of a JSON value: plain `dict`, `list`, `str` and `int`.
+    Objects come out with their keys in canonical order, at every level."""
     if depth > _MAX_DEPTH:
         raise PayloadTooLargeError(
             f"{where} is nested more than {_MAX_DEPTH} levels deep, which cannot fit in "
@@ -140,7 +147,7 @@ def _json_value(value: object, where: str, error: _ErrorClass, depth: int = 0) -
         for raw_key, item in value.items():
             key = _key(raw_key, where, error)
             copied[key] = _json_value(item, f"{where}[{key!r}]", error, depth + 1)
-        return copied
+        return {key: copied[key] for key in sorted(copied, key=_utf16)}
     if isinstance(value, list | tuple):
         return [
             _json_value(item, f"{where}[{index}]", error, depth + 1)
@@ -156,7 +163,7 @@ def _json_value(value: object, where: str, error: _ErrorClass, depth: int = 0) -
 def _extra(
     value: object, where: str, error: _ErrorClass, reserved: frozenset[str] | tuple[str, ...]
 ) -> dict[str, JSONValue]:
-    """The unknown keys of an object: a mapping of JSON values that sets no known key."""
+    """The unknown keys of an object, in canonical order: JSON values that set no known key."""
     if not isinstance(value, Mapping):
         _fail(error, f"{where} must be a mapping")
     copied = cast("dict[str, JSONValue]", _json_value(value, where, error))
@@ -164,11 +171,6 @@ def _extra(
         if key in reserved:
             _fail(error, f"{where} must not hold the key {key!r}, which has its own field")
     return copied
-
-
-def _sorted_extra(extra: Mapping[str, JSONValue]) -> list[str]:
-    """Unknown keys in UTF-16 code unit order, as the TypeScript SDK sorts them (DESIGN 9.4)."""
-    return sorted(extra, key=lambda key: key.encode("utf-16-be"))
 
 
 def _freeze(extra: dict[str, JSONValue]) -> Mapping[str, JSONValue]:
@@ -243,7 +245,7 @@ class Principal:
         if self.tenant is not None:
             result["tenant"] = self.tenant
         extra = _extra(self.extra, "actor.onBehalfOf.extra", InvalidActorError, _PRINCIPAL_KEYS)
-        for key in _sorted_extra(extra):
+        for key in extra:
             result[key] = extra[key]
         return result
 
@@ -400,7 +402,7 @@ class Context:
             key: value for key, value in zip(_CONTEXT_KEYS, known, strict=True) if value is not None
         }
         extra = _extra(self.extra, "context.extra", InvalidContextError, _CONTEXT_KEYS)
-        for key in _sorted_extra(extra):
+        for key in extra:
             result[key] = extra[key]
         return result
 
@@ -417,7 +419,7 @@ def _actor_payload(actor: Actor, context: Context | None) -> dict[str, JSONValue
         result["context"] = context.to_dict()
     # Validated again: a nested container of `extra` is a copy, but a caller can still reach it.
     extra = _extra(actor.extra, "actor.extra", InvalidActorError, _ACTOR_KEYS)
-    for key in _sorted_extra(extra):
+    for key in extra:
         result[key] = extra[key]
     return result
 

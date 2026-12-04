@@ -268,9 +268,9 @@ def test_unknown_keys_sort_by_utf16_code_units() -> None:
     assert order == ["10", "9", "B", "_", "a", "b", "é", "\U0001f600", "￿"]
 
 
-def test_nested_objects_keep_their_order() -> None:
+def test_nested_objects_sort_their_keys() -> None:
     actor = Actor.user("u", extra={"x": {"b": 1, "a": 2}})
-    assert Scope.build(actor).json == '{"type":"user","id":"u","x":{"b":1,"a":2}}'
+    assert Scope.build(actor).json == '{"type":"user","id":"u","x":{"a":2,"b":1}}'
 
 
 def test_strings_are_raw_utf8_and_escaped_as_json_stringify_does() -> None:
@@ -687,3 +687,34 @@ def test_f055_doubly_invalid_payload_reports_the_actor_first(payload: dict[str, 
     with pytest.raises(InvalidActorError) as raised:
         Scope.from_payload(payload)
     assert raised.value.code == "INVALID_ACTOR"
+
+
+# Canonical order at every level (F-015)
+
+
+def test_f015_equal_actors_have_equal_tags() -> None:
+    first = Actor.user("u", extra={"meta": {"b": 1, "a": [{"d": 0, "c": 0}]}})
+    second = Actor.user("u", extra={"meta": {"a": [{"c": 0, "d": 0}], "b": 1}})
+    assert first == second
+    assert Scope.build(first).encoded == Scope.build(second).encoded
+
+
+def test_f015_canonical_bytes_follow_the_spec_at_every_level() -> None:
+    # spec/transport.md, "Canonical JSON and base64url encoding": known keys in their fixed
+    # order, then unknown keys in lexicographic (UTF-16 code unit) order, nested objects of extra
+    # included. Not JSON.stringify's order, which puts integer-like keys first (DESIGN 9.4).
+    payload = {
+        "😀": 1,
+        "10": {"￿": 0, "😀": 0, "9": 0, "10": 0},
+        "9": 2,
+        "context": {"b": {"z": 0, "1": 0}, "a": 1, "requestId": "r"},
+        "onBehalfOf": {"x": {"b": 0, "a": 0}, "2": 0, "id": "p", "type": "user"},
+        "id": "u",
+        "type": "user",
+    }
+    expected = (
+        '{"type":"user","id":"u","onBehalfOf":{"type":"user","id":"p","2":0,"x":{"a":0,"b":0}},'
+        '"context":{"requestId":"r","a":1,"b":{"1":0,"z":0}},'
+        '"10":{"10":0,"9":0,"😀":0,"￿":0},"9":2,"😀":1}'
+    )
+    assert Scope.from_payload(payload).json.encode() == expected.encode()
