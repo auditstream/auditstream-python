@@ -357,6 +357,26 @@ def test_retag_passes_standard_conforming_strings_after_tag_removal() -> None:
     assert off == f"SELECT 'a\\'' --\n{A.comment}"
 
 
+def test_retag_removes_a_tag_after_an_escaped_pair() -> None:
+    # `\'` does not close the value of `a`: the pair stays and B's pair goes (F-071).
+    sql = f"SELECT 1 /*a='\\'',auditstream='{ENC_B}'*/"
+    assert check_retagged(sql, A) == f"SELECT 1 /*a='\\''*/ {A.comment}"
+
+
+@pytest.mark.parametrize(
+    ("after", "expected"),
+    [(" ", f"  {A.comment}"), ("\n", f"\n {A.comment}")],
+    ids=["space", "line-feed"],
+)
+def test_retag_removes_a_tag_at_the_start_of_the_text(after: str, expected: str) -> None:
+    assert check_retagged(B.comment + after, A) == expected
+
+
+def test_retag_removes_a_duplicate_tag_followed_only_by_whitespace() -> None:
+    sql = f"\r {A.comment}\r{A.comment}"
+    assert check_retagged(sql, A) == f"\r {A.comment}"
+
+
 def test_retag_keeps_pairs_byte_for_byte() -> None:
     pairs = "db.driver='psycopg%3A3',route='%2Fa',traceparent='00-ab-cd-01'"
     sql = f"SELECT 1 /*{pairs},auditstream='{ENC_A}'*/"
