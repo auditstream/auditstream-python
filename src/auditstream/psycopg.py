@@ -10,9 +10,17 @@ existing connection::
 
 The actor is read when `execute`, `executemany`, `stream` or `copy` is called, in the calling
 thread or task. Not tagged, as the spec asks an adapter to document: server-side cursors
-(`conn.cursor(name=...)`), whose writes can only come from functions run by a later `FETCH`
-(use `SET_CONFIG_SQL` in the transaction there), psycopg's own `BEGIN`, `COMMIT` and
-`SAVEPOINT`, which write no rows, and two cursors that bypass the audited factory. A cursor
+(`conn.cursor(name=...)`), psycopg's own `BEGIN`, `COMMIT` and `SAVEPOINT`, and two cursors
+that bypass the audited factory.
+
+Writes made while an untagged statement runs record a NULL actor, even inside a scope:
+deferred constraint triggers and other writes fired at `COMMIT`; the functions of a `WITH HOLD`
+cursor, which write when the transaction of the `DECLARE` commits, or at the `DECLARE` itself on
+an autocommit connection; the functions of a server-side cursor, which write at each `FETCH`.
+Inside an explicit transaction, `SET_CONFIG_SQL` sets the actor for all of them, `COMMIT`
+included; an autocommit connection has no transaction for it.
+
+A cursor
 constructed directly (`ClientCursor(conn)`, `AsyncClientCursor(conn)`, `Cursor(conn)`): use
 `conn.cursor()` or `audited_cursor_class(ClientCursor)(conn)`. A `cursor_factory` set on a
 connection that `instrument()` configured: a pool keeps that factory for later borrowers, so a

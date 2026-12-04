@@ -10,8 +10,10 @@ cursor class: they never read or bind an actor. The actor is read by the audited
 SQLAlchemy calls `execute` or `executemany`, in the calling thread, so ORM flushes, Core,
 `text()`, `exec_driver_sql`, savepoints, insertmanyvalues, bulk operations and
 `engine.raw_connection()` are all tagged with the scope active when they run. With psycopg 3 a
-tagged statement is never prepared on the server. Not tagged: `stream_results`, which uses
-server-side cursors (see `auditstream.psycopg`).
+tagged statement is never prepared on the server. Not tagged: `stream_results` and `yield_per`,
+which use server-side cursors whose functions write at each `FETCH`, and the driver's `COMMIT`,
+where deferred constraint triggers write; inside the transaction, `SET_CONFIG_SQL` covers both
+(see `auditstream.psycopg`).
 """
 
 from __future__ import annotations

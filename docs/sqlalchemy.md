@@ -82,11 +82,17 @@ psycopg 3 prepares fail with or without Auditstream: turn preparing off there wi
 ## Not tagged
 
 - `stream_results=True` and `yield_per` on psycopg 3 or psycopg2 use server-side (named)
-  cursors, which are not tagged. If functions they call write rows, use `SET_CONFIG_SQL`.
-- The driver's own `BEGIN` and `COMMIT`, which write nothing.
+  cursors, which are not tagged. Functions they call write at each `FETCH`, with a NULL actor.
+- The driver's own `BEGIN` and `COMMIT`. Deferred constraint triggers and any other write fired
+  at commit run during that `COMMIT` (`session.commit()`, `engine.begin()` leaving its block,
+  the commit at the end of a Flask request), with a NULL actor even inside a scope.
+- `WITH HOLD` cursors of the driver (on `engine.raw_connection()`): their functions write when
+  the transaction commits, or at the `DECLARE` on an autocommit connection, before any `FETCH`.
 
-`SET_CONFIG_SQL` sets the actor for the rest of an explicit transaction and wins over the
-comment. Use it only inside a transaction:
+`SET_CONFIG_SQL` sets the actor for the rest of an explicit transaction, its `COMMIT` included,
+and wins over the comment, so it covers all of these inside a transaction. It does nothing on
+an autocommit connection (`isolation_level="AUTOCOMMIT"`), where there is no transaction for it.
+Use it only inside a transaction:
 
 ```python
 from auditstream import SET_CONFIG_SQL

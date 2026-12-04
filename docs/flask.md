@@ -101,7 +101,8 @@ Under gevent:
 `sqlalchemy=db` instruments every engine of `db` for the app, binds included. Initialize
 `Auditstream` after `db.init_app(app)`; otherwise it raises `RuntimeError`. Flask-SQLAlchemy's
 session is scoped to the app context, so requests never share one; flush or commit inside the
-request.
+request. Writes that deferred constraint triggers make at that commit carry no tag: see "Not
+tagged" in [docs/sqlalchemy.md](sqlalchemy.md) for `SET_CONFIG_SQL`.
 
 `auditstream init --migrations alembic --table public.invoice --out migrations/versions` writes
 an Alembic revision next to Flask-Migrate's own, on its current head. `flask db upgrade` applies

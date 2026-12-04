@@ -13,9 +13,13 @@ parameters included (`mogrify`), and sends that; `executemany` tags the query on
 and `copy_from` are rebuilt as the text psycopg2 itself builds, then tagged. `extras.execute_batch`
 and `execute_values` send one joined text through `execute`: it gets one tag at its end, which
 every statement of it reads. Not tagged, as the spec asks an adapter to document: named
-(server-side) cursors, whose writes can only come from functions run by a later `FETCH` (use
-`SET_CONFIG_SQL` in the transaction there), `copy_to`, which only reads, the `BEGIN` and
-`COMMIT` psycopg2 sends itself, and two cursors that bypass the audited factory. A cursor
+(server-side) cursors, `copy_to`, which only reads, the `BEGIN` and `COMMIT` psycopg2 sends
+itself, and two cursors that bypass the audited factory. Writes made while one of these runs
+record a NULL actor, even inside a scope: deferred constraint triggers and other writes fired at
+`COMMIT`; the functions of a `WITH HOLD` named cursor, which write when the transaction of the
+`DECLARE` commits, or at the `DECLARE` itself in autocommit; the functions of a named cursor,
+which write at each `FETCH`. Inside an explicit transaction, `SET_CONFIG_SQL` sets the actor
+for all of them, `COMMIT` included; in autocommit there is no transaction for it. A cursor
 constructed directly (`extensions.cursor(conn)`): use `conn.cursor()` or
 `audited_cursor_class(extensions.cursor)(conn)`. A `cursor_factory` set on a connection that
 `instrument()` configured: a pool keeps that factory for later borrowers, so a pool takes
