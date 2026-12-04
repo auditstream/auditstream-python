@@ -25,7 +25,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from auditstream import Scope, audit
+from auditstream import Scope, UnsupportedQueryError, audit
 from auditstream.psycopg import AsyncAuditConnection, AuditConnection
 from tests.support import db, drivers
 from tests.support.db import Database
@@ -352,4 +352,32 @@ def test_generated_statements_record_the_scope(database: Database, driver: str) 
 
         send()
     finally:
+        conn.close()
+
+
+# F-004 (audit proof): PostgreSQL rejects a statement that ends inside an unterminated string.
+# Inside a scope whose encoded actor holds `--`, it must still be rejected: the tag's first quote
+# must not close the string and turn the rest of the tag into SQL and a line comment. The SDK
+# refuses it before anything is sent.
+F004_ACTOR = {"type": "user", "id": "s\ufffd"}
+
+
+@pytest.mark.parametrize("driver", DRIVERS)
+def test_f004_unterminated_string_fails_inside_a_scope_as_outside(
+    database: Database, driver: str
+) -> None:
+    assert "--" in Scope.build(F004_ACTOR).encoded
+    run = str(uuid.uuid4())
+    statement = f"INSERT INTO note (run, writer, body) SELECT '{run}', 's', 'abc"
+    conn = drivers.connect(driver, database.dsn)
+    try:
+        with pytest.raises(drivers.errors(driver).SyntaxError):
+            drivers.run(conn, statement)
+        conn.rollback()
+        with audit.scope(F004_ACTOR), pytest.raises(UnsupportedQueryError):
+            drivers.run(conn, statement)
+        # Nothing was sent: the transaction is still usable and holds no row.
+        assert db.rows(conn, "SELECT body FROM note WHERE run = %s", (run,)) == []
+    finally:
+        conn.rollback()
         conn.close()

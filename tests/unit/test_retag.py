@@ -7,9 +7,11 @@ and expected texts, plus the cases of DESIGN 2.4 that the TypeScript tests leave
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
-from auditstream import Scope, audit
+from auditstream import Scope, UnsupportedQueryError, audit
 from auditstream.transport import Outgoing, decode_sql, outgoing, retag_sql, tag_sql
 from tests.support.tags import auditstream_keys, run_pairs
 
@@ -332,17 +334,17 @@ def test_retag_with_standard_conforming_strings_off() -> None:
     sql = f"SELECT 'it\\'s' /*auditstream='{ENC_A}'*/"
     off = retag_sql(sql, B, standard_conforming_strings=False)
     assert off == f"SELECT 'it\\'s' /*auditstream='{ENC_B}'*/"
-    # With it on, `'it\'` is the string and the rest lexes differently: no trailing comment
-    # holds a tag, so the scope's tag is appended and the earlier text stays.
-    on = retag_sql(sql, B)
-    assert on == f"{sql} /*auditstream='{ENC_B}'*/"
-    assert records(on, B)
+    # With it on, `'it\'` is the string and `'*/` opens one that never closes: refused, since
+    # the quote of an appended tag would close it (F-004).
+    with pytest.raises(UnsupportedQueryError):
+        retag_sql(sql, B)
 
 
 def test_tag_sql_passes_standard_conforming_strings() -> None:
     sql = f"SELECT 'a\\'' {B.comment}"
-    # On: `'a\'` is the string and `' /*…` never closes, so A's tag is appended.
-    assert tag_sql(sql, A) == f"{sql} {A.comment}"
+    # On: `'a\'` is the string and `' /*…` never closes, so no tag is appended (F-004).
+    with pytest.raises(UnsupportedQueryError):
+        tag_sql(sql, A)
     # Off: `'a\''` is one string, B's tag is the final comment and is kept.
     assert tag_sql(sql, A, standard_conforming_strings=False) == sql
 
@@ -411,4 +413,38 @@ def test_outgoing_passes_standard_conforming_strings() -> None:
     sql = f"SELECT 'it\\'s' /*auditstream='{ENC_A}'*/"
     off = outgoing(sql, B, standard_conforming_strings=False)
     assert off.text == retag_sql(sql, B, standard_conforming_strings=False)
-    assert off.text != outgoing(sql, B).text
+    with pytest.raises(UnsupportedQueryError):
+        outgoing(sql, B)
+
+
+# F-004 (audit proof): a statement that ends inside an unterminated single-quoted string. The
+# first quote of an appended tag would close that string, and the base64url value of this actor
+# holds `--`, which would turn the tag's closing `'*/` into a line comment, so the text would
+# parse. The SDK must not append there: it raises, as PostgreSQL rejects the text outside a scope.
+F004_SCOPE = Scope.build({"type": "user", "id": "s\ufffd"})
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 'abc",
+        "INSERT INTO note (body) SELECT 'abc",
+        "SELECT E'abc\\'",
+        "SELECT 1 /*c='1'*/ 'abc",
+        f"SELECT 'abc {A.comment}",
+        'SELECT "abc',
+        "SELECT $$abc",
+    ],
+)
+@pytest.mark.parametrize("fn", [retag_sql, tag_sql], ids=["retag_sql", "tag_sql"])
+def test_f004_no_tag_appended_inside_an_unterminated_string(fn: Any, sql: str) -> None:
+    assert "--" in F004_SCOPE.encoded
+    with pytest.raises(UnsupportedQueryError, match="never closes"):
+        fn(sql, F004_SCOPE)
+    with pytest.raises(UnsupportedQueryError):
+        outgoing(sql, F004_SCOPE)
+    with audit.scope(F004_SCOPE.actor), pytest.raises(UnsupportedQueryError):
+        tag_sql(sql)
+    # Outside a scope the text goes out as it is, and PostgreSQL rejects it.
+    assert tag_sql(sql) == sql
+    assert outgoing(sql, None).text == sql

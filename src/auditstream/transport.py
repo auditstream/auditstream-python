@@ -17,14 +17,17 @@ from auditstream._lexer import (
     SQL_WHITESPACE,
     TAIL_WINDOW,
     CommentSpan,
+    TailInfo,
     has_marker,
     in_tail_window,
+    may_end_in_quote,
     may_end_with_run,
     scan_tail,
 )
 from auditstream._model import ACTOR_TYPES, MAX_PAYLOAD_BYTES, Actor, Context, Scope
 from auditstream._scope import _current
 from auditstream._sqlcommenter import AUDITSTREAM_KEY, find_tag, read_pairs
+from auditstream.errors import UnsupportedQueryError
 
 __all__ = [
     "Decoded",
@@ -258,6 +261,24 @@ def _append(sql: str, scope: Scope, after_line_comment: bool) -> str:
     return f"{sql}{separator}{scope.comment}"
 
 
+_OPEN_QUOTE = (
+    "the statement ends inside a string, quoted identifier or dollar quote that never closes: "
+    "a tag appended there could close it and change the statement, so it is not sent (F-004)"
+)
+
+
+def _scan(sql: str, standard_conforming_strings: bool) -> TailInfo | None:
+    """The tail of `sql`, or `None` when the cheap tests show that the scope's comment can be
+    appended after a space without a scan. Raises `UnsupportedQueryError` when the text ends
+    inside a quoted token: PostgreSQL rejects it as sent, and must reject it inside a scope too."""
+    if not (has_marker(sql) or may_end_with_run(sql) or may_end_in_quote(sql)):
+        return None
+    tail = scan_tail(sql, standard_conforming_strings=standard_conforming_strings)
+    if tail.ends_in_quote:
+        raise UnsupportedQueryError(_OPEN_QUOTE)
+    return tail
+
+
 def _ends_in_line_comment(sql: str, standard_conforming_strings: bool) -> bool:
     return (
         may_end_with_run(sql)
@@ -286,14 +307,18 @@ def tag_sql(
     prepares past `prepare_threshold`. A driver that prepares it, such as asyncpg's statement
     cache, keeps the actor in a named prepared statement ("Named prepared statements
     prohibition").
+
+    Raises `UnsupportedQueryError` when `sql` ends inside a string, quoted identifier or
+    dollar quote that never closes: PostgreSQL rejects that text, and the quote of an appended
+    tag could close the string and make it run (F-004).
     """
     if scope is None:
         scope = _current.get()
         if scope is None:
             return sql
-    if not (has_marker(sql) or may_end_with_run(sql)):
+    tail = _scan(sql, standard_conforming_strings)
+    if tail is None:
         return _append(sql, scope, after_line_comment=False)
-    tail = scan_tail(sql, standard_conforming_strings=standard_conforming_strings)
     last = tail.run[-1] if tail.ends_with_block else None
     if last is not None and last.closed and last.slash_free and is_tagged(sql):
         # The lexically final comment is the one `decode_sql` reads (its body holds no `/`).
@@ -410,11 +435,15 @@ def retag_sql(sql: str, scope: Scope, *, standard_conforming_strings: bool = Tru
     prepares past `prepare_threshold`. A driver that prepares it, such as asyncpg's statement
     cache, keeps the actor in a named prepared statement ("Named prepared statements
     prohibition").
+
+    Raises `UnsupportedQueryError` when `sql` ends inside a string, quoted identifier or
+    dollar quote that never closes, as `tag_sql` does.
     """
-    if not (has_marker(sql) or may_end_with_run(sql)):
-        # No comment follows the last token and the text does not end inside a `--` comment.
+    tail = _scan(sql, standard_conforming_strings)
+    if tail is None:
+        # No comment follows the last token and the text does not end inside a `--` comment
+        # or a quoted token.
         return _append(sql, scope, after_line_comment=False)
-    tail = scan_tail(sql, standard_conforming_strings=standard_conforming_strings)
     edits = _edits(sql, tail.run)
     if (
         len(edits) == 1
@@ -436,10 +465,11 @@ def outgoing(
 ) -> Outgoing:
     """What a driver sends for `sql` (DESIGN 3.1): the one function every integration calls.
 
-    Inside a scope, the text of `retag_sql`, never prepared. Outside a scope, `sql` unchanged
-    (an existing tag is kept), prepared only when it does not contain `auditstream=` at all:
-    a statement that may carry a tag never becomes a prepared statement, whatever the driver's
-    preparation threshold ("Named prepared statements prohibition").
+    Inside a scope, the text of `retag_sql`, never prepared; like `retag_sql`, it raises
+    `UnsupportedQueryError` for text that ends inside an unterminated quoted token. Outside a
+    scope, `sql` unchanged (an existing tag is kept), prepared only when it does not contain
+    `auditstream=` at all: a statement that may carry a tag never becomes a prepared statement,
+    whatever the driver's preparation threshold ("Named prepared statements prohibition").
     """
     if scope is None:
         return Outgoing(sql, _MARKER_PREFIX not in sql)

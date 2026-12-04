@@ -61,7 +61,8 @@ class NoActiveScopeError(AuditstreamError, LookupError):
 
 
 class UnsupportedQueryError(AuditstreamError, TypeError):
-    """Inside a scope, a query that the driver cannot turn into SQL text to tag."""
+    """Inside a scope, a query that the driver cannot turn into SQL text to tag, or text that
+    ends inside a string, quoted identifier or dollar quote that never closes."""
 
     code: ClassVar[ErrorCode] = "UNSUPPORTED_QUERY"
 
