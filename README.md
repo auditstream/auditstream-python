@@ -78,7 +78,7 @@ the comment. `SET LOCAL` with a literal is not offered: no actor JSON is ever qu
 from auditstream.psycopg import AuditConnection, AsyncAuditConnection, instrument
 
 conn = AuditConnection.connect(dsn)  # or instrument(psycopg.connect(dsn))
-pool = ConnectionPool(dsn, connection_class=AuditConnection)  # or configure=instrument
+pool = ConnectionPool(dsn, connection_class=AuditConnection)
 apool = AsyncConnectionPool(dsn, connection_class=AsyncAuditConnection)
 ```
 
@@ -89,6 +89,13 @@ psycopg converts them as usual and the resulting text is tagged. Not tagged: ser
 (`conn.cursor(name=...)`; use `SET_CONFIG_SQL` if functions they run write rows) and psycopg's
 own `BEGIN`/`COMMIT`/`SAVEPOINT`, which write nothing. Behind PgBouncer before 1.21 or with
 `max_prepared_statements = 0`, use `prepare_threshold=None`.
+
+Two cursors bypass the audited factory and are not tagged either. A cursor constructed directly,
+`ClientCursor(conn)` or `AsyncClientCursor(conn)`: use `conn.cursor()` (set `conn.cursor_factory`)
+or `audited_cursor_class(ClientCursor)(conn)`. A `cursor_factory` set on a connection that
+`instrument()` configured: a pool keeps that factory for later borrowers, so give a pool
+`connection_class=AuditConnection`, whose setter audits any factory, rather than
+`configure=instrument`.
 
 ## psycopg2
 
@@ -110,8 +117,10 @@ psycopg2 never prepares statements on the server. Template strings cannot run on
 inside a scope they raise `UnsupportedQueryError`. Not tagged: named cursors
 (`conn.cursor(name=...)`), `copy_to`, and psycopg2's own `BEGIN`/`COMMIT`.
 `instrument(conn)` audits an existing connection's current cursor class only: a
-`cursor_factory` set on it later, or passed to `conn.cursor()`, is not audited. Prefer
-`connect()` or `AuditConnection`, which audit those too.
+`cursor_factory` set on it later, which a pool keeps for later borrowers, or passed to
+`conn.cursor()`, is not audited. Prefer `connect()` or `AuditConnection`, which audit those too.
+A cursor constructed directly, `extensions.cursor(conn)`, is not tagged: use `conn.cursor()` or
+`audited_cursor_class(extensions.cursor)(conn)`.
 
 On both drivers a cursor class of your own (`cursor_factory`) is audited by placing the SDK right
 above the driver's own cursor: your methods run first, so a comment they append to the query (a

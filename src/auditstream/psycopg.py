@@ -5,14 +5,18 @@ Use `AuditConnection` / `AsyncAuditConnection` as the connection class, or `inst
 existing connection::
 
     conn = AuditConnection.connect(dsn)
-    pool = ConnectionPool(dsn, connection_class=AuditConnection)  # or configure=instrument
+    pool = ConnectionPool(dsn, connection_class=AuditConnection)
     apool = AsyncConnectionPool(dsn, connection_class=AsyncAuditConnection)
 
 The actor is read when `execute`, `executemany`, `stream` or `copy` is called, in the calling
 thread or task. Not tagged, as the spec asks an adapter to document: server-side cursors
 (`conn.cursor(name=...)`), whose writes can only come from functions run by a later `FETCH`
-(use `SET_CONFIG_SQL` in the transaction there), and psycopg's own `BEGIN`, `COMMIT` and
-`SAVEPOINT`, which write no rows.
+(use `SET_CONFIG_SQL` in the transaction there), psycopg's own `BEGIN`, `COMMIT` and
+`SAVEPOINT`, which write no rows, and two cursors that bypass the audited factory. A cursor
+constructed directly (`ClientCursor(conn)`, `AsyncClientCursor(conn)`, `Cursor(conn)`): use
+`conn.cursor()` or `audited_cursor_class(ClientCursor)(conn)`. A `cursor_factory` set on a
+connection that `instrument()` configured: a pool keeps that factory for later borrowers, so a
+pool takes `connection_class=AuditConnection`, whose setter audits it.
 
 Template strings (Python 3.14, psycopg 3.3 or newer): psycopg converts the template as it would
 without Auditstream, and the SQL text that results is tagged; its parameters are sent unchanged.
@@ -450,8 +454,10 @@ ConnT = TypeVar("ConnT", bound=Connection[Any] | AsyncConnection[Any])
 def instrument(conn: ConnT) -> ConnT:
     """Audit the cursors of an existing connection and return it; idempotent. It works as the
     `configure` callback of a `ConnectionPool`. An `AsyncConnectionPool` awaits its callback:
-    use `connection_class=AsyncAuditConnection` there. A `cursor_factory` set on `conn` later
-    is not audited; `AuditConnection` audits those too."""
+    use `connection_class=AsyncAuditConnection` there. Not audited: a `cursor_factory` set on
+    `conn` later, which a pool keeps for later borrowers (`connection_class=AuditConnection`
+    audits it), and a cursor constructed directly (`ClientCursor(conn)`; use `conn.cursor()` or
+    `audited_cursor_class(ClientCursor)(conn)`)."""
     if isinstance(conn, Connection | AsyncConnection):
         conn.cursor_factory = audited_cursor_class(conn.cursor_factory)
         return conn

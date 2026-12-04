@@ -14,9 +14,13 @@ and `copy_from` are rebuilt as the text psycopg2 itself builds, then tagged. `ex
 and `execute_values` send one joined text through `execute`: it gets one tag at its end, which
 every statement of it reads. Not tagged, as the spec asks an adapter to document: named
 (server-side) cursors, whose writes can only come from functions run by a later `FETCH` (use
-`SET_CONFIG_SQL` in the transaction there), `copy_to`, which only reads, and the `BEGIN` and
-`COMMIT` psycopg2 sends itself. Template strings cannot run on psycopg2: inside a scope they
-raise `UnsupportedQueryError`.
+`SET_CONFIG_SQL` in the transaction there), `copy_to`, which only reads, the `BEGIN` and
+`COMMIT` psycopg2 sends itself, and two cursors that bypass the audited factory. A cursor
+constructed directly (`extensions.cursor(conn)`): use `conn.cursor()` or
+`audited_cursor_class(extensions.cursor)(conn)`. A `cursor_factory` set on a connection that
+`instrument()` configured: a pool keeps that factory for later borrowers, so a pool takes
+`connection_factory=AuditConnection`, which audits it. Template strings cannot run on
+psycopg2: inside a scope they raise `UnsupportedQueryError`.
 """
 
 from __future__ import annotations
@@ -254,8 +258,11 @@ ConnT = TypeVar("ConnT", bound=extensions.connection)
 def instrument(conn: ConnT) -> ConnT:
     """Audit the cursors of an existing connection and return it; idempotent. The cursor class
     it uses now is wrapped, including the one a connection class such as `RealDictConnection`
-    picks itself (`LoggingConnection`: after `initialize()`). A `cursor_factory` set on `conn`
-    later, or passed to `conn.cursor()`, is not audited; `AuditConnection` audits those too."""
+    picks itself (`LoggingConnection`: after `initialize()`). Not audited: a `cursor_factory`
+    set on `conn` later, which a pool keeps for later borrowers, or passed to `conn.cursor()`
+    (`AuditConnection` audits those), and a cursor constructed directly
+    (`extensions.cursor(conn)`; use `conn.cursor()` or
+    `audited_cursor_class(extensions.cursor)(conn)`)."""
     if not isinstance(conn, extensions.connection):
         raise TypeError(f"{type(conn).__name__} is not a psycopg2 connection")
     if isinstance(conn, AuditConnection):
