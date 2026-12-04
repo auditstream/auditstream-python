@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import gc
 import inspect
 import os
@@ -465,4 +466,61 @@ def test_f021_async_callable_object_raises_the_documented_type_error(how: str) -
     with pytest.raises(TypeError, match=r"^_AsyncCallable returned coroutine, .*use `async def`"):
         _ = wrapped()  # raises: the wrapper closed the coroutine
     assert target.ran is False
+    assert audit.current() is None
+
+
+# F-023 (item 308-27): DESIGN 1.3, "`asyncio.to_thread` and `loop.run_in_executor` with
+# `contextvars.copy_context().run` do [inherit the scope]", and the asyncio paths around it.
+
+
+def test_f023_to_thread_and_run_in_executor_with_copy_context_carry_the_scope() -> None:
+    async def main() -> list[str | None]:
+        loop = asyncio.get_running_loop()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            # Start the worker outside the scope: with `thread_inherit_context` it keeps the
+            # context it started in, and the plain call must show that it gets no scope.
+            await loop.run_in_executor(pool, actor_id)
+            with audit.scope(ALICE):
+                in_thread = await asyncio.to_thread(actor_id)
+                copied = await loop.run_in_executor(pool, contextvars.copy_context().run, actor_id)
+                plain = await loop.run_in_executor(pool, actor_id)
+            outside = await asyncio.to_thread(actor_id)
+        return [in_thread, copied, plain, outside]
+
+    assert asyncio.run(main()) == ["alice", "alice", None, None]
+    assert audit.current() is None
+
+
+def test_f023_task_group_children_and_cancellation() -> None:
+    async def nested() -> str | None:
+        with audit.scope(BOB):
+            await asyncio.sleep(0)
+            return actor_id()
+
+    async def late() -> str | None:
+        await asyncio.sleep(0.01)
+        return actor_id()
+
+    async def cancelled() -> None:
+        with audit.scope(ALICE):
+            await asyncio.sleep(10)
+
+    async def main() -> list[Any]:
+        async with asyncio.TaskGroup() as group:
+            with audit.scope(ALICE):
+                child = group.create_task(_plain())
+                inner = group.create_task(nested())
+                after = group.create_task(late())  # runs past the block, keeps its copy
+        seen: list[Any] = [child.result(), inner.result(), after.result(), actor_id()]
+        task = asyncio.create_task(cancelled())
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(cancelled(), 0.01)
+        seen.append(actor_id())
+        return seen
+
+    assert asyncio.run(main()) == ["alice", "bob", "alice", None, None]
     assert audit.current() is None
