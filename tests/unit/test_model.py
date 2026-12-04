@@ -23,7 +23,7 @@ from auditstream import (
     errors,
     safe_request_id,
 )
-from auditstream.transport import encode
+from auditstream.transport import decode_sql, encode
 
 # Worked examples of spec/transport.md, "Canonical JSON and base64url encoding".
 MINIMAL_JSON = '{"type":"user","id":"usr_42"}'
@@ -442,3 +442,26 @@ def test_lone_surrogate_error_does_not_chain_the_value(extra: dict[str, Any] | N
     assert "SECRET" not in str(error)
     assert error.__cause__ is None
     assert error.__suppress_context__
+
+
+# Typed constructors (F-066)
+
+
+@pytest.mark.parametrize("kind", ["user", "api_key", "ai_agent", "service", "system"])
+def test_typed_constructors_keep_on_behalf_of_tenant_and_extra(kind: str) -> None:
+    # F-066: a constructor that dropped on_behalf_of would record a service acting for a user as
+    # the bare service. Checked on the model, the payload and what the engine's reader decodes.
+    principal = Principal("user", "usr_1", tenant="t1", extra={"p": 1})
+    actor = getattr(Actor, kind)("id_1", on_behalf_of=principal, tenant="t2", extra={"k": "v"})
+    assert actor == Actor(kind, "id_1", principal, "t2", {"k": "v"})  # type: ignore[arg-type]
+    expected = {
+        "type": kind,
+        "id": "id_1",
+        "onBehalfOf": {"type": "user", "id": "usr_1", "tenant": "t1", "p": 1},
+        "tenant": "t2",
+        "k": "v",
+    }
+    assert actor.to_dict() == expected
+    decoded = decode_sql("SELECT 1 " + Scope.build(actor).comment)
+    assert decoded.actor_source == "comment"
+    assert decoded.actor == expected
