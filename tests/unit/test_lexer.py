@@ -79,6 +79,12 @@ def test_line_comment_ended_by_a_line_break(newline: str) -> None:
     assert info == ([], False, False)
 
 
+def test_carriage_return_ends_a_line_comment() -> None:
+    assert scan_tail("SELECT 1 -- a\r, 'x\r' -- b").ends_in_line_comment
+    assert not scan_tail("SELECT 1 --\rSELECT 2").ends_in_line_comment
+    assert not scan_tail("--\r';").ends_in_line_comment
+
+
 def test_block_comment_inside_a_line_comment_is_text() -> None:
     sql = f"SELECT 1 -- {TAG}"
     assert scan_tail(sql) == ([], True, False)
@@ -186,6 +192,12 @@ def test_unterminated_string_runs_to_the_end() -> None:
     assert scan_tail(f"SELECT 'open {TAG}") == ([], False, False)
 
 
+def test_backslash_before_a_line_comment_depends_on_the_setting() -> None:
+    sql = "SELECT 1 = '\\' -- '"
+    assert not scan_tail(sql, standard_conforming_strings=False).ends_in_line_comment
+    assert scan_tail(sql, standard_conforming_strings=True).ends_in_line_comment
+
+
 # Escape strings
 
 
@@ -221,6 +233,11 @@ def test_continuation_needs_a_line_break() -> None:
 def test_continuation_does_not_cross_a_block_comment() -> None:
     sql = "SELECT E'a'\n/*c='1'*/\n'b\\' /*x='2'*/"
     assert bodies(sql) == ["x='2'"]
+
+
+def test_escape_string_doubling_and_continuation_hide_a_line_comment() -> None:
+    assert not scan_tail("SELECT E'a'\n'b\\' -- '").ends_in_line_comment
+    assert not scan_tail("SELECT E'a''\\' -- '").ends_in_line_comment
 
 
 def test_unterminated_escape_string_runs_to_the_end() -> None:
@@ -281,6 +298,15 @@ def test_dollar_after_another_character_opens_a_quote(before: str) -> None:
 def test_dollar_right_after_a_one_letter_identifier_at_the_start() -> None:
     # `e$a$` is one identifier, so `/*` opens a comment; a dollar quote would hide it.
     assert len(scan_tail("e$a$/*").run) == 1
+
+
+@pytest.mark.parametrize(
+    "sql", ["SELECT $a$x$a$, '$a$' /*k='v'*/", "SELECT a$/*k='v'*/", "SELECT 1 -/*k='v'*/"]
+)
+def test_comment_right_after_a_dollar_quote_or_an_operator_is_the_run(sql: str) -> None:
+    info = scan_tail(sql)
+    assert [span.body(sql) for span in info.run] == ["k='v'"]
+    assert info.ends_with_block
 
 
 def test_unterminated_dollar_quote_runs_to_the_end() -> None:

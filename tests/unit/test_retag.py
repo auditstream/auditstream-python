@@ -339,6 +339,24 @@ def test_retag_with_standard_conforming_strings_off() -> None:
     assert records(on, B)
 
 
+def test_tag_sql_passes_standard_conforming_strings() -> None:
+    sql = f"SELECT 'a\\'' {B.comment}"
+    # On: `'a\'` is the string and `' /*…` never closes, so A's tag is appended.
+    assert tag_sql(sql, A) == f"{sql} {A.comment}"
+    # Off: `'a\''` is one string, B's tag is the final comment and is kept.
+    assert tag_sql(sql, A, standard_conforming_strings=False) == sql
+
+
+def test_retag_passes_standard_conforming_strings_after_tag_removal() -> None:
+    # After B's tag is removed, the text must end in a `--` comment (on) or not: a wrong
+    # setting would put the tag after a space inside the comment, or a line break too many.
+    sql = f"SELECT '\\' --\n{B.comment}"
+    assert retag_sql(sql, A) == f"SELECT '\\' --\n{A.comment}"
+    sql = f"SELECT 'a\\'' --\n{B.comment}"
+    off = retag_sql(sql, A, standard_conforming_strings=False)
+    assert off == f"SELECT 'a\\'' --\n{A.comment}"
+
+
 def test_retag_keeps_pairs_byte_for_byte() -> None:
     pairs = "db.driver='psycopg%3A3',route='%2Fa',traceparent='00-ab-cd-01'"
     sql = f"SELECT 1 /*{pairs},auditstream='{ENC_A}'*/"
