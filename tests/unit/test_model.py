@@ -482,3 +482,40 @@ def test_encode_carries_the_context() -> None:
     assert decoded.actor_source == "comment"
     assert decoded.actor == {"type": "user", "id": "usr_1"}
     assert decoded.context == {"requestId": "req_1", "source": "api", "k": "v"}
+
+
+# Nesting limit of extra (F-068)
+
+
+def nested(container: str, levels: int) -> Any:
+    """`levels` objects or lists around a number."""
+    value: Any = 0
+    for _ in range(levels):
+        value = {"k": value} if container == "object" else [value]
+    return value
+
+
+NESTING_PLACEMENTS: dict[str, Any] = {
+    "actor": lambda v: Actor.user("u", extra={"n": v}),
+    "on-behalf-of": lambda v: Principal("user", "u", extra={"n": v}),
+    "context": lambda v: Context(extra={"n": v}),
+}
+
+
+@pytest.mark.parametrize("placement", NESTING_PLACEMENTS)
+@pytest.mark.parametrize("container", ["object", "list"])
+def test_extra_nesting_limit_is_exactly_256_levels(container: str, placement: str) -> None:
+    # F-068: `extra={"n": v}` puts `v` at level 1, so 255 containers put the number at level 256,
+    # the deepest allowed; one more is too deep, before any serialization. (A scope of the
+    # 255-level value is over 512 bytes, so the boundary is checked on the model.)
+    build = NESTING_PLACEMENTS[placement]
+    build(nested(container, 255))
+    with pytest.raises(PayloadTooLargeError, match="nested more than 256 levels"):
+        build(nested(container, 256))
+
+
+def test_deep_object_nesting_is_an_auditstream_error() -> None:
+    # F-068: if object levels were not counted, this would end in a RecursionError, which is not
+    # an AuditstreamError (a Flask resolver would answer 500 instead of rejecting the actor).
+    with pytest.raises(PayloadTooLargeError):
+        Actor.user("u", extra={"n": nested("object", 5000)})
