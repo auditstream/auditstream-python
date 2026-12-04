@@ -184,23 +184,32 @@ def test_entering_an_active_manager_raises() -> None:
         assert actor_id() == "alice"
 
 
-def test_exit_out_of_order_raises_and_resets_to_before_the_scope() -> None:
-    """Rule 4, hardened by 308-15 (F-017): the error is raised after the reset, never instead."""
-    with audit.scope(ALICE):
-        outer, inner = audit.scope(BOB), audit.scope({"type": "user", "id": "carol"})
-        outer.__enter__()
-        inner.__enter__()
-        with pytest.raises(RuntimeError, match="reverse order"):
-            outer.__exit__(None, None, None)
-        assert actor_id() == "alice"
-        with pytest.raises(RuntimeError, match="not active"):  # its token is spent
-            outer.__exit__(None, None, None)
-        assert actor_id() == "alice"
-    assert audit.current() is None
-    # The inner scope's late exit raises too, and brings back no actor that already exited.
+def test_exit_out_of_order_raises_and_does_not_reset() -> None:
+    outer, inner = audit.scope(ALICE), audit.scope(BOB)
+    outer.__enter__()
+    inner.__enter__()
     with pytest.raises(RuntimeError, match="reverse order"):
-        inner.__exit__(None, None, None)
+        outer.__exit__(None, None, None)
+    assert actor_id() == "bob"
+    inner.__exit__(None, None, None)
+    outer.__exit__(None, None, None)
     assert audit.current() is None
+
+
+def test_a_decorated_coroutine_left_misordered_raises_and_restores_its_caller() -> None:
+    """308-15 (F-017): the call boundary of `_wrap` unwinds its own token, async too."""
+
+    @audit.scope(BOB)
+    async def leaves_a_scope_open() -> None:
+        audit.scope(ALICE).__enter__()
+
+    async def caller() -> str | None:
+        with audit.scope({"type": "user", "id": "carol"}):
+            with pytest.raises(RuntimeError, match="reverse order"):
+                await leaves_a_scope_open()
+            return actor_id()
+
+    assert asyncio.run(caller()) == "carol"
 
 
 # Threads and bind.
@@ -361,3 +370,25 @@ def test_f021_async_callable_object_raises_the_documented_type_error(how: str) -
         _ = wrapped()  # raises: the wrapper closed the coroutine
     assert target.ran is False
     assert audit.current() is None
+
+
+def test_a_late_misordered_exit_leaves_another_jobs_live_scope_alone() -> None:
+    """F-017 review: a generator kept by a failed job bound under bob holds alice's scope, whose
+    token remembers bob. Closing it later, inside carol's job, raises and must leave carol's
+    scope current: resetting that token would bring back bob, an actor that already exited."""
+
+    def carol_job() -> list[str | None]:
+        seen = [actor_id()]
+        with pytest.raises(RuntimeError, match="reverse order"):
+            _KEPT.pop().close()
+        return [*seen, actor_id()]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with audit.scope(BOB):
+            buggy = audit.bind(_paginator_kept_across_a_yield)
+        with pytest.raises(RuntimeError, match="reverse order"):
+            pool.submit(buggy).result()
+        with audit.scope({"type": "user", "id": "carol"}):
+            for_carol = audit.bind(carol_job)
+        assert pool.submit(for_carol).result() == ["carol", "carol"]
+        assert pool.submit(actor_id).result() is None

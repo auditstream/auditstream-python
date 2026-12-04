@@ -568,3 +568,37 @@ def test_failed_reverse_order_exit_leaves_no_scope_in_a_reused_thread(database: 
         executor.submit(unbound_write).result()
     with db.connect() as conn:
         assert db.misattributed(conn, run, 2, full_actor) == []
+
+
+def test_a_late_misordered_exit_leaves_another_jobs_live_scope_alone(database: Database) -> None:
+    """F-017 review: a failed job bound under bob keeps a generator holding alice's scope.
+    Closing it later inside carol's job must not bring bob back: carol's writes are carol's."""
+    run = str(uuid.uuid4())
+    kept: list[Iterator[None]] = []
+
+    def paginator() -> Iterator[None]:
+        with audit.scope(full_actor("alice")):
+            yield
+
+    def buggy() -> None:
+        page = paginator()
+        next(page)
+        kept.append(page)
+
+    def carol_job() -> None:
+        with AuditConnection.connect(database.dsn, autocommit=True) as conn:
+            conn.execute(INSERT, (run, "carol"))
+            with pytest.raises(RuntimeError, match="reverse order"):
+                kept.pop().close()  # as a finalizer would, when carol drops the cached page
+            conn.execute(INSERT, (run, "carol"))
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with audit.scope(full_actor("bob")):
+            for_bob = audit.bind(buggy)
+        with pytest.raises(RuntimeError, match="reverse order"):
+            executor.submit(for_bob).result()
+        with audit.scope(full_actor("carol")):
+            for_carol = audit.bind(carol_job)
+        executor.submit(for_carol).result()
+    with db.connect() as conn:
+        assert db.misattributed(conn, run, 2, full_actor) == []

@@ -24,20 +24,17 @@ SET_CONFIG_SQL: Final = "SELECT pg_catalog.set_config('auditstream.actor', %s, t
 parameter, inside an explicit transaction. It takes precedence over the comment."""
 
 
-def _exit(scope: Scope | None, token: Token[Scope | None]) -> None:
-    current = _current.get()
-    if current is scope:
+def _exit(scope: Scope | None, token: Token[Scope | None], *, unwind: bool = False) -> None:
+    """Rule 4 (DESIGN 1.3): a manager that is not the innermost scope raises and does not reset,
+    as resetting would bring back the scope before it, which may have exited since, over a live
+    one. With `unwind`, for the call boundary of `_wrap` only (308-15, F-017), it first resets
+    its own token, set by the same call: that restores the caller's scope, so a misuse inside
+    the call never outlives it in a reused thread."""
+    if _current.get() is scope:
         _current.reset(token)
         return
-    # Rule 4 (DESIGN 1.3), hardened by 308-15 (F-017): the misuse still raises, but first resets
-    # to the value before this scope, so the scopes left open above it do not outlive the error
-    # in a reused thread. With no scope current there is nothing to unwind, and a reset could
-    # only bring back an actor that already exited: fail closed, keep none.
-    try:
-        if current is not None:
-            _current.reset(token)
-    except (ValueError, RuntimeError) as error:  # a token of another context, or already used
-        raise RuntimeError("scopes must exit in reverse order") from error
+    if unwind:
+        _current.reset(token)
     raise RuntimeError("scopes must exit in reverse order")
 
 
@@ -63,7 +60,7 @@ def _wrap(scope: Scope | None, fn: Callable[P, R]) -> Callable[P, R]:
             try:
                 return await run(*args, **kwargs)
             finally:
-                _exit(scope, token)
+                _exit(scope, token, unwind=True)
 
         return cast(Callable[P, R], run_async)
 
@@ -73,7 +70,7 @@ def _wrap(scope: Scope | None, fn: Callable[P, R]) -> Callable[P, R]:
         try:
             result = fn(*args, **kwargs)
         finally:
-            _exit(scope, token)
+            _exit(scope, token, unwind=True)
         if _deferred(result):
             if inspect.iscoroutine(result) or inspect.isgenerator(result):
                 result.close()
@@ -113,9 +110,9 @@ class ScopeManager:
     safe across threads, as each call activates anew.
 
     Exiting while another scope opened after this one is still active raises
-    `RuntimeError("scopes must exit in reverse order")`, after resetting to the scope that was
-    current before this one, so the misuse leaves no scope behind (with no scope current, it
-    keeps none).
+    `RuntimeError("scopes must exit in reverse order")` and resets nothing (rule 4). A call
+    decorated or bound with `audit.bind` that ends with such a scope still open raises the same
+    error after restoring its caller's scope, so the misuse never outlives the call.
     """
 
     __slots__ = ("_scope", "_token")
@@ -134,8 +131,8 @@ class ScopeManager:
         token = self._token
         if token is None:
             raise RuntimeError("this scope is not active")
-        self._token = None  # spent, even when the exit raises (rule 4)
         _exit(self._scope, token)
+        self._token = None
 
     async def __aenter__(self) -> Scope:
         return self.__enter__()
