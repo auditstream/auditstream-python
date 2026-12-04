@@ -114,7 +114,7 @@ and the keys of nested objects too, so equal actors always get the same tag.
 
 The canonical JSON of the actor and its context must fit in 512 UTF-8 bytes. An actor,
 `onBehalfOf` or context that cannot fit on its own (a string over 510 characters, a value nested
-more than 256 levels deep, an object with too many keys) raises `PayloadTooLargeError` as soon as
+too deep to fit, an object with too many keys) raises `PayloadTooLargeError` as soon as
 it is built, before it is copied or serialized; `Scope.build` checks the whole payload.
 
 ### What the tag reveals
