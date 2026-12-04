@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import json
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -615,3 +616,54 @@ def test_a_context_may_hold_unknown_keys_named_like_actor_keys() -> None:
     decoded = decode_sql("SELECT 1 " + scope.comment)
     assert decoded.actor == {"type": "user", "id": "a"}
     assert decoded.context == {"type": "service", "id": "s"}
+
+
+# Numbers in unknown keys (F-053)
+
+README = (Path(__file__).resolve().parents[2] / "README.md").read_text(encoding="utf-8")
+FLASK_DOCS = (Path(__file__).resolve().parents[2] / "docs/flask.md").read_text(encoding="utf-8")
+
+SCHEMA_VALID_NUMBERS = [
+    pytest.param({"confidence": 0.93}, None, id="fraction-in-actor"),
+    pytest.param({"zz": 2**53}, None, id="int-2**53"),
+    pytest.param({"zz": -(2**53)}, None, id="int-minus-2**53"),
+    pytest.param({"zz": 3.238513939649072e-34}, None, id="tiny-float"),
+    pytest.param({}, {"requestId": "r", "score": 0.5}, id="fraction-in-context"),
+]
+
+
+@pytest.mark.parametrize(("unknown", "context"), SCHEMA_VALID_NUMBERS)
+def test_numbers_the_spec_permits_but_the_sdk_rejects(
+    unknown: dict[str, Any], context: dict[str, Any] | None
+) -> None:
+    # F-053: these payloads are valid against spec/schemas/actor.schema.json and the TypeScript
+    # SDK encodes them; the numbers rule of DESIGN 1.2 rejects them (DESIGN 9.5) and the README
+    # says so. A string carries such a value.
+    payload: dict[str, Any] = {"type": "user", "id": "u", **unknown}
+    if context is not None:
+        payload["context"] = context
+    error = InvalidActorError if context is None else InvalidContextError
+    with pytest.raises(error):
+        Scope.from_payload(payload)
+    as_strings = {key: str(value) for key, value in unknown.items()}
+    Scope.from_payload({"type": "user", "id": "u", **as_strings})
+
+
+def test_readme_states_the_numbers_rule_for_unknown_keys() -> None:
+    # F-053: the rule narrows spec/transport.md ("Unknown keys ... MUST remain permitted"), so the
+    # user-facing docs state it.
+    section = flat(README.split("\n### Numbers in unknown keys\n", 1)[1].split("\n#", 1)[0])
+    for words in (
+        "`-9007199254740991` to `9007199254740991`",
+        "`1.0` is written `1`",
+        "A fraction (`0.93`)",
+        "`InvalidActorError`, or `InvalidContextError` in the context",
+        "stricter than `spec/transport.md`",
+        "as a string",
+    ):
+        assert words in section, words
+    assert "README.md#numbers-in-unknown-keys" in FLASK_DOCS
+
+
+def flat(text: str) -> str:
+    return " ".join(text.split())
