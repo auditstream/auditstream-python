@@ -38,8 +38,11 @@ Or `ext = Auditstream(actor=...)`, then `ext.init_app(app)` in an application fa
 given to `init_app` replace the constructor's for that app.
 
 - `actor(request)` returns an `Actor`, its JSON mapping, or `None` for a request without an
-  actor. It runs in a `before_request` function appended after those already registered, so
-  initialize `Auditstream` after the authentication extensions it reads.
+  actor. It runs in an app-level `before_request` function appended after those already
+  registered, so initialize `Auditstream` after the authentication extensions it reads. Flask
+  runs blueprint `before_request` functions after every app-level one: when the resolver
+  returned `None` there, it is called again just before the view, after the blueprint hooks,
+  and the scope opens then. So authentication in a blueprint hook gives the actor to the view.
 - `context(request)` returns a `Context` or `None` (the default: nothing is recorded). It runs
   only when there is an actor. Pass client-supplied IDs through `safe_request_id`: an unsafe one
   would make the request fail.
@@ -48,8 +51,8 @@ given to `init_app` replace the constructor's for that app.
 
 ## Requiring an actor
 
-With `required=True`, a request without an actor raises `ActorRequiredError` before the view
-runs, and Flask answers 401. Render it with `errorhandler(ActorRequiredError)` or
+With `required=True`, a request without an actor raises `ActorRequiredError` just before the
+view runs, after the app and blueprint `before_request` functions, and Flask answers 401. Render it with `errorhandler(ActorRequiredError)` or
 `errorhandler(401)`; the default answer has no `WWW-Authenticate` header, since the scheme is the
 application's, so add it there.
 
