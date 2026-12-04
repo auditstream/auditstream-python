@@ -67,8 +67,14 @@ with audit.scope({"type": "user", "id": "usr_42"}, context={"requestId": "req_1"
 ```
 
 `audit.scope` is also an `async with` block and a decorator. Work deferred past the block runs
-outside the scope: wrap it with `audit.bind(fn)`. Inside a generator, open the scope around the
-work only, never across a `yield`, or the consumer gets its actor. `audit.set_config_value()` is
+under the scope current where it runs, not the block's: wrap it with `audit.bind(fn)`. Submit
+executor work as `audit.bind(fn)`: with Python 3.14 `thread_inherit_context` (the default of
+free-threaded builds), a worker thread keeps the scope current when it started and runs unbound
+work of later requests as that actor. Generator cleanup runs under the scope current where the
+generator is closed or collected: close it inside the scope (`contextlib.closing`). Open a
+psycopg pool at startup, outside any scope: its workers keep the context they started in. See
+[Threads and pools](docs/sqlalchemy.md#threads-and-pools). Inside a generator, open the scope
+around the work only, never across a `yield`, or the consumer gets its actor. `audit.set_config_value()` is
 the parameter of `SET_CONFIG_SQL`, which works only inside an explicit transaction and wins over
 the comment. `SET LOCAL` with a literal is not offered: no actor JSON is ever quoted by hand.
 
