@@ -227,7 +227,7 @@ def test_deep_nesting_is_too_large_without_recursing_forever() -> None:
     value: list[Any] = []
     for _ in range(5000):
         value = [value]
-    with pytest.raises(PayloadTooLargeError, match="nested more than 256 levels"):
+    with pytest.raises(PayloadTooLargeError, match="longer than 512 UTF-8 bytes"):
         Actor.user("u", extra={"x": value})
     cycle: list[Any] = []
     cycle.append(cycle)
@@ -505,14 +505,14 @@ NESTING_PLACEMENTS: dict[str, Any] = {
 
 @pytest.mark.parametrize("placement", NESTING_PLACEMENTS)
 @pytest.mark.parametrize("container", ["object", "list"])
-def test_extra_nesting_limit_is_exactly_256_levels(container: str, placement: str) -> None:
-    # F-068: `extra={"n": v}` puts `v` at level 1, so 255 containers put the number at level 256,
-    # the deepest allowed; one more is too deep, before any serialization. (A scope of the
-    # 255-level value is over 512 bytes, so the boundary is checked on the model.)
+def test_extra_nesting_is_bounded_by_the_byte_budget(container: str, placement: str) -> None:
+    # F-068: deep nesting of objects and lists is refused in every placement, before any
+    # serialization. Since F-005 the byte budget does it: each level costs at least two bytes,
+    # so 255 levels, which 308-21 accepted on the model, can never fit in 512 bytes.
     build = NESTING_PLACEMENTS[placement]
-    build(nested(container, 255))
-    with pytest.raises(PayloadTooLargeError, match="nested more than 256 levels"):
-        build(nested(container, 256))
+    build(nested(container, 50))
+    with pytest.raises(PayloadTooLargeError, match="longer than 512 UTF-8 bytes"):
+        build(nested(container, 255))
 
 
 def test_deep_object_nesting_is_an_auditstream_error() -> None:
@@ -718,3 +718,53 @@ def test_f015_canonical_bytes_follow_the_spec_at_every_level() -> None:
         '"10":{"10":0,"9":0,"😀":0,"￿":0},"9":2,"😀":1}'
     )
     assert Scope.from_payload(payload).json.encode() == expected.encode()
+
+
+# Byte budget (F-005)
+
+F005_PEAK_LIMIT = 1_000_000  # bytes; the payload itself is at most 512
+
+
+@pytest.mark.parametrize(
+    "actor",
+    [
+        pytest.param(lambda: {"type": "user", "id": "x" * 50_000_000}, id="id-50M-chars"),
+        pytest.param(lambda: {"type": "user", "id": "a", "x": ["s"] * 1_000_000}, id="list-1M"),
+        pytest.param(
+            lambda: {"type": "user", "id": "a", "x": dict.fromkeys(map(str, range(10**6)))},
+            id="dict-1M",
+        ),
+        pytest.param(lambda: dict.fromkeys(map(str, range(10**6)), 0), id="keys-1M"),
+        pytest.param(lambda: {"type": "user", "id": "a", "x" * 50_000_000: 0}, id="key-50M-chars"),
+    ],
+)
+def test_f005_oversized_actor_rejected_with_bounded_memory(actor: Any) -> None:
+    # F-005: the limit is enforced while the value is validated, before any copy, JSON text or
+    # UTF-8 encoding that grows with the input.
+    import tracemalloc  # noqa: PLC0415
+
+    value = actor()
+    tracemalloc.start()
+    try:
+        with pytest.raises(PayloadTooLargeError):
+            Scope.build(value)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < F005_PEAK_LIMIT, f"peak extra allocation {peak} bytes before the rejection"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"x": [0] * 241},
+        {"x": [None] * 96},
+        {"x": [[]] * 160},
+        {"x": {str(key): {} for key in range(61)}},
+    ],
+    ids=["numbers", "nulls", "lists", "objects"],
+)
+def test_f005_budget_never_refuses_a_payload_that_fits(extra: dict[str, Any]) -> None:
+    # The budget charges each value at most its own JSON bytes, so 512 bytes still fit.
+    json_text = Scope.build(Actor.user("u", extra=extra)).json
+    assert len(json_text.encode()) <= 512

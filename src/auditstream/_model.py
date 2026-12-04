@@ -44,8 +44,6 @@ ACTOR_TYPES: frozenset[str] = frozenset({"user", "api_key", "ai_agent", "service
 MAX_PAYLOAD_BYTES = 512
 #: The largest integer that JavaScript represents exactly, so both SDKs spell it the same way.
 MAX_SAFE_INTEGER = 2**53 - 1
-# Each level of nesting costs at least two bytes ("[]"), so deeper values never fit the limit.
-_MAX_DEPTH = MAX_PAYLOAD_BYTES // 2
 
 # The keys each object sets itself; `extra` cannot hold them.
 _ACTOR_KEYS = frozenset({"type", "id", "onBehalfOf", "tenant", "context"})
@@ -53,6 +51,28 @@ _PRINCIPAL_KEYS = frozenset({"type", "id", "tenant", "onBehalfOf"})
 _CONTEXT_KEYS = ("requestId", "source", "ip", "userAgent")
 
 _ErrorClass: TypeAlias = type[InvalidActorError] | type[InvalidContextError]
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+class _Budget:
+    """A running lower bound of an object's canonical JSON size, spent while it is validated.
+
+    Each value is charged no more bytes than its JSON takes (one per code point of a string, plus
+    quotes), so a payload that fits is never refused, and one that cannot fit is refused before
+    its copy, its JSON text or its UTF-8 encoding grows with the input (F-005).
+    """
+
+    __slots__ = ("left",)
+
+    def __init__(self) -> None:
+        self.left = MAX_PAYLOAD_BYTES
+
+    def spend(self, size: int, where: str) -> None:
+        self.left -= size
+        if self.left < 0:
+            raise PayloadTooLargeError(
+                f"{where} makes the canonical JSON longer than {MAX_PAYLOAD_BYTES} UTF-8 bytes"
+            )
 
 
 def _fail(error: _ErrorClass, message: str) -> NoReturn:
@@ -74,26 +94,30 @@ def _redacted_repr(obj: object, names: tuple[str, ...]) -> str:
     return f"{type(obj).__name__}({', '.join(parts)})"
 
 
-def _check_text(value: str, where: str, error: _ErrorClass) -> None:
-    """Reject NUL and lone surrogates, which PostgreSQL cannot store (`spec/actor.md`)."""
+def _check_text(value: str, where: str, error: _ErrorClass, budget: _Budget | None = None) -> None:
+    """Reject NUL and lone surrogates, which PostgreSQL cannot store (`spec/actor.md`), then
+    charge the budget. Neither check copies the value."""
     if "\x00" in value:
         _fail(error, f"{where} must not contain NUL (U+0000)")
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError:
-        # `from None`: the chained error's `object` would hold the value.
+    if _SURROGATE.search(value):
+        # `from None`, as when `encode` found it: no chained error may carry the value.
         raise error(f"{where} must not contain a lone surrogate") from None
+    (budget or _Budget()).spend(len(value) + 2, where)
 
 
-def _non_empty_text(value: object, where: str, error: _ErrorClass) -> str:
+def _non_empty_text(
+    value: object, where: str, error: _ErrorClass, budget: _Budget | None = None
+) -> str:
     if not isinstance(value, str) or not value:
         _fail(error, f"{where} must be a non-empty string")
-    _check_text(value, where, error)
+    _check_text(value, where, error, budget)
     return str.__str__(value)
 
 
-def _optional_text(value: object, where: str, error: _ErrorClass) -> str | None:
-    return None if value is None else _non_empty_text(value, where, error)
+def _optional_text(
+    value: object, where: str, error: _ErrorClass, budget: _Budget | None = None
+) -> str | None:
+    return None if value is None else _non_empty_text(value, where, error, budget)
 
 
 def _number(value: int | float, where: str, error: _ErrorClass) -> int:
@@ -109,15 +133,14 @@ def _number(value: int | float, where: str, error: _ErrorClass) -> int:
     return value
 
 
-def _key(key: object, where: str, error: _ErrorClass) -> str:
+def _key(key: object, where: str, error: _ErrorClass, budget: _Budget | None = None) -> str:
     if not isinstance(key, str):
         _fail(error, f"{where} has a key that is not a string")
     if "\x00" in key:
         _fail(error, f"{where} has a key that contains NUL (U+0000)")
-    try:
-        key.encode("utf-8")
-    except UnicodeEncodeError:
+    if _SURROGATE.search(key):
         raise error(f"{where} has a key that contains a lone surrogate") from None
+    (budget or _Budget()).spend(len(key) + 3, where)  # `"key":`
     return str.__str__(key)
 
 
@@ -127,30 +150,31 @@ def _utf16(key: str) -> bytes:
     return key.encode("utf-16-be")
 
 
-def _json_value(value: object, where: str, error: _ErrorClass, depth: int = 0) -> JSONValue:
+def _json_value(value: object, where: str, error: _ErrorClass, budget: _Budget) -> JSONValue:
     """A validated, normalized copy of a JSON value: plain `dict`, `list`, `str` and `int`.
-    Objects come out with their keys in canonical order, at every level."""
-    if depth > _MAX_DEPTH:
-        raise PayloadTooLargeError(
-            f"{where} is nested more than {_MAX_DEPTH} levels deep, which cannot fit in "
-            f"{MAX_PAYLOAD_BYTES} bytes"
-        )
+    Objects come out with their keys in canonical order, at every level. Each container costs
+    two bytes of the budget, which also bounds the nesting (at most 256 levels, no recursion
+    problem)."""
     if value is None or type(value) is bool:
+        budget.spend(4, where)  # null, true, false
         return value
     if type(value) is int or type(value) is float:
+        budget.spend(1, where)
         return _number(value, where, error)
     if isinstance(value, str):
-        _check_text(value, where, error)
+        _check_text(value, where, error, budget)
         return str.__str__(value)
     if isinstance(value, Mapping):
+        budget.spend(2, where)
         copied: dict[str, JSONValue] = {}
         for raw_key, item in value.items():
-            key = _key(raw_key, where, error)
-            copied[key] = _json_value(item, f"{where}[{key!r}]", error, depth + 1)
+            key = _key(raw_key, where, error, budget)
+            copied[key] = _json_value(item, f"{where}[{key!r}]", error, budget)
         return {key: copied[key] for key in sorted(copied, key=_utf16)}
     if isinstance(value, list | tuple):
+        budget.spend(2, where)
         return [
-            _json_value(item, f"{where}[{index}]", error, depth + 1)
+            _json_value(item, f"{where}[{index}]", error, budget)
             for index, item in enumerate(value)
         ]
     if isinstance(value, numbers.Number):
@@ -161,12 +185,16 @@ def _json_value(value: object, where: str, error: _ErrorClass, depth: int = 0) -
 
 
 def _extra(
-    value: object, where: str, error: _ErrorClass, reserved: frozenset[str] | tuple[str, ...]
+    value: object,
+    where: str,
+    error: _ErrorClass,
+    reserved: frozenset[str] | tuple[str, ...],
+    budget: _Budget | None = None,
 ) -> dict[str, JSONValue]:
     """The unknown keys of an object, in canonical order: JSON values that set no known key."""
     if not isinstance(value, Mapping):
         _fail(error, f"{where} must be a mapping")
-    copied = cast("dict[str, JSONValue]", _json_value(value, where, error))
+    copied = cast("dict[str, JSONValue]", _json_value(value, where, error, budget or _Budget()))
     for key in copied:
         if key in reserved:
             _fail(error, f"{where} must not hold the key {key!r}, which has its own field")
@@ -187,6 +215,9 @@ def _actor_type(value: object, where: str) -> ActorType:
 def _mapping(value: object, where: str, error: _ErrorClass) -> Mapping[str, object]:
     if not isinstance(value, Mapping):
         _fail(error, f"{where} must be a JSON object")
+    if len(value) > MAX_PAYLOAD_BYTES // 4:
+        # Each key costs at least four bytes (`"":0`): no need to read them all (F-005).
+        raise PayloadTooLargeError(f"{where} has too many keys to fit in {MAX_PAYLOAD_BYTES} bytes")
     for key in value:
         _key(key, where, error)
     return cast("Mapping[str, object]", value)
@@ -212,12 +243,13 @@ class Principal:
         return _redacted_repr(self, ("type", "id", "tenant", "extra"))
 
     def __post_init__(self) -> None:
-        where = "actor.onBehalfOf"
+        where, budget = "actor.onBehalfOf", _Budget()
         object.__setattr__(self, "type", _actor_type(self.type, where))
-        object.__setattr__(self, "id", _non_empty_text(self.id, f"{where}.id", InvalidActorError))
-        tenant = _optional_text(self.tenant, f"{where}.tenant", InvalidActorError)
+        text = _non_empty_text(self.id, f"{where}.id", InvalidActorError, budget)
+        object.__setattr__(self, "id", text)
+        tenant = _optional_text(self.tenant, f"{where}.tenant", InvalidActorError, budget)
         object.__setattr__(self, "tenant", tenant)
-        extra = _extra(self.extra, f"{where}.extra", InvalidActorError, _PRINCIPAL_KEYS)
+        extra = _extra(self.extra, f"{where}.extra", InvalidActorError, _PRINCIPAL_KEYS, budget)
         object.__setattr__(self, "extra", _freeze(extra))
 
     @classmethod
@@ -264,13 +296,15 @@ class Actor:
         return _redacted_repr(self, ("type", "id", "on_behalf_of", "tenant", "extra"))
 
     def __post_init__(self) -> None:
+        budget = _Budget()
         object.__setattr__(self, "type", _actor_type(self.type, "actor"))
-        object.__setattr__(self, "id", _non_empty_text(self.id, "actor.id", InvalidActorError))
+        text = _non_empty_text(self.id, "actor.id", InvalidActorError, budget)
+        object.__setattr__(self, "id", text)
         if self.on_behalf_of is not None and not isinstance(self.on_behalf_of, Principal):
             _fail(InvalidActorError, "actor.onBehalfOf must be a Principal")
-        tenant = _optional_text(self.tenant, "actor.tenant", InvalidActorError)
+        tenant = _optional_text(self.tenant, "actor.tenant", InvalidActorError, budget)
         object.__setattr__(self, "tenant", tenant)
-        extra = _extra(self.extra, "actor.extra", InvalidActorError, _ACTOR_KEYS)
+        extra = _extra(self.extra, "actor.extra", InvalidActorError, _ACTOR_KEYS, budget)
         object.__setattr__(self, "extra", _freeze(extra))
 
     @classmethod
@@ -376,11 +410,12 @@ class Context:
         return _redacted_repr(self, ("request_id", "source", "ip", "user_agent", "extra"))
 
     def __post_init__(self) -> None:
-        names = ("request_id", "source", "ip", "user_agent")
+        names, budget = ("request_id", "source", "ip", "user_agent"), _Budget()
         for name, key in zip(names, _CONTEXT_KEYS, strict=True):
-            value = _optional_text(getattr(self, name), f"context.{key}", InvalidContextError)
+            where = f"context.{key}"
+            value = _optional_text(getattr(self, name), where, InvalidContextError, budget)
             object.__setattr__(self, name, value)
-        extra = _extra(self.extra, "context.extra", InvalidContextError, _CONTEXT_KEYS)
+        extra = _extra(self.extra, "context.extra", InvalidContextError, _CONTEXT_KEYS, budget)
         object.__setattr__(self, "extra", _freeze(extra))
 
     @classmethod
