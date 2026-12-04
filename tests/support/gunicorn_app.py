@@ -12,6 +12,11 @@ statement, so the test can check every row against its own request.
 - `?kind=stream`: three writes, one per chunk of a streamed response, sent through the engine
   while the server iterates the response, without `stream_with_context`.
 
+`POST /async-notes/<run>` is an async view (`flask[async]`, run by asgiref), served only by the
+`sync` and `gthread` workers: docs/flask.md says async views are not supported under gevent.
+`?how=sync` writes with the sync driver inside the coroutine, `?how=to_thread` in
+`asyncio.to_thread`, which copies the context.
+
 Each response has an `X-In-Flight` header: how many requests the worker process was handling at
 once when its view ended, so the test can tell that requests did overlap. `/info` names the wait
 functions of the drivers. Under gevent, psycopg2 gets `psycogreen`'s wait callback (the docs ask
@@ -24,6 +29,7 @@ Environment: `AUDITSTREAM_TEST_DSN`, `AUDITSTREAM_TEST_DRIVER` (`psycopg` or `ps
 
 from __future__ import annotations
 
+import asyncio
 import os
 import random
 import threading
@@ -63,7 +69,7 @@ def _wait_functions(driver: str) -> dict[str, str | None]:
     return {"psycopg2": None if callback is None else callback.__module__}
 
 
-def create_app() -> Flask:
+def create_app() -> Flask:  # noqa: PLR0915
     driver = os.environ["AUDITSTREAM_TEST_DRIVER"]
     if os.environ["AUDITSTREAM_TEST_WORKER"] == "gevent" and driver == "psycopg2":
         from psycogreen.gevent import patch_psycopg  # noqa: PLC0415
@@ -135,6 +141,23 @@ def create_app() -> Flask:
         if prepared != [(0,)]:
             raise AssertionError(f"tagged statements prepared on the server: {prepared}")
         db.session.commit()
+        return "created"
+
+    @app.post("/async-notes/<run>")
+    async def create_async(run: str) -> Any:
+        writer = request.headers.get(ACTOR)
+        how = request.args["how"]
+        engine = db.engine
+
+        def write() -> None:
+            with engine.begin() as connection:
+                connection.execute(insert(note).values(run=run, writer=writer, body=how))
+
+        if how == "to_thread":
+            await asyncio.to_thread(write)
+        else:
+            await asyncio.sleep(random.uniform(0, 0.002))
+            write()
         return "created"
 
     return app
