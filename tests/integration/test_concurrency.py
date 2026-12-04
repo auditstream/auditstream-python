@@ -126,6 +126,45 @@ def test_pipeline_transactions_from_threads(database: Database) -> None:
     assert_attributed(run, 32 * 5 * 3)
 
 
+def test_async_pipeline_transactions_from_tasks(database: Database) -> None:
+    """GHSA-8x7w-74gw-268h with tasks (F-049): 32 tasks send pipelined transactions on a shared
+    async pool of 4. `AsyncAuditCursorMixin.execute` tags each statement with its own caller's
+    scope, a nested scope included, when it is queued: statements of one pipeline are never
+    batched under the scope of the first."""
+    run = str(uuid.uuid4())
+
+    async def work(pool: AsyncConnectionPool[Any], worker: int) -> None:
+        actor = actor_of(worker)
+        writer = actor and actor["id"]
+        nested = {"type": "service", "id": f"job-{worker}"}
+        rng = random.Random(worker)
+        for _ in range(5):
+            async with (
+                pool.connection() as conn,
+                conn.pipeline(),
+                conn.transaction(),
+                scope_of(actor),
+            ):
+                await conn.execute(SLOW_INSERT, (run, writer, rng.uniform(0, 0.002)))
+                async with audit.scope(nested):
+                    await conn.execute(INSERT, (run, nested["id"]))
+                await conn.execute(INSERT, (run, writer))
+
+    async def main() -> None:
+        pool = AsyncConnectionPool(
+            database.dsn,
+            min_size=4,
+            max_size=4,
+            connection_class=AsyncAuditConnection,
+            open=False,
+        )
+        async with pool:
+            await asyncio.gather(*(work(pool, worker) for worker in range(32)))
+
+    asyncio.run(main())
+    assert_attributed(run, 32 * 5 * 3)
+
+
 def test_psycopg2_batched_transactions_from_threads(database: Database) -> None:
     """GHSA-8x7w-74gw-268h with psycopg2: 32 threads send transactions of `execute_batch` and
     `execute_values` pages on a shared pool of 4. Each call is tagged with its own caller's
