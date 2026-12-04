@@ -77,8 +77,10 @@ def _wrap(scope: Scope | None, fn: Callable[P, R]) -> Callable[P, R]:
         if _deferred(result):
             if inspect.iscoroutine(result) or inspect.isgenerator(result):
                 result.close()
+            # A callable object has no `__qualname__` of its own (F-021): name its class.
+            name = getattr(fn, "__qualname__", type(fn).__qualname__)
             raise TypeError(
-                f"{fn.__qualname__} returned {type(result).__name__}, which would run "
+                f"{name} returned {type(result).__name__}, which would run "
                 "outside the scope: use `async def`, or `with` inside the function"
             )
         return result

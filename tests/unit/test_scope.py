@@ -337,3 +337,27 @@ def test_failed_reverse_order_exit_leaves_no_scope_in_a_reused_thread(buggy: Any
         after_close = pool.submit(_close_kept).result()
     assert (later, after_close) == (None, None)
 
+
+# F-021 (audit proof): rule 1 for a callable object whose `__call__` is `async def`.
+# `inspect.iscoroutinefunction(instance)` is False, so the sync wrapper runs it and gets a
+# coroutine back: that must raise the `TypeError` of rule 1 (after closing the coroutine).
+
+
+class _AsyncCallable:
+    def __init__(self) -> None:
+        self.ran = False
+
+    async def __call__(self) -> str | None:
+        self.ran = True
+        return actor_id()
+
+
+@pytest.mark.parametrize("how", ["bind", "decorator"])
+def test_f021_async_callable_object_raises_the_documented_type_error(how: str) -> None:
+    target = _AsyncCallable()
+    with audit.scope(ALICE):
+        wrapped = audit.bind(target) if how == "bind" else audit.scope(BOB)(target)
+    with pytest.raises(TypeError, match=r"^_AsyncCallable returned coroutine, .*use `async def`"):
+        _ = wrapped()  # raises: the wrapper closed the coroutine
+    assert target.ran is False
+    assert audit.current() is None
