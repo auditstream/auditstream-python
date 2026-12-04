@@ -59,6 +59,21 @@ def _fail(error: _ErrorClass, message: str) -> NoReturn:
     raise error(message)
 
 
+def _redacted_repr(obj: object, names: tuple[str, ...]) -> str:
+    """`Name(type='user', id=..., ...)`: the fields set, never their values, which may be
+    personal data (`spec/actor.md`, privacy rule); only `type`, from a fixed set, is shown."""
+    parts = []
+    for name in names:
+        value = getattr(obj, name)
+        if name == "type":
+            parts.append(f"type={value!r}")
+        elif isinstance(value, Principal):
+            parts.append(f"{name}={value!r}")
+        elif value:
+            parts.append(f"{name}=...")
+    return f"{type(obj).__name__}({', '.join(parts)})"
+
+
 def _check_text(value: str, where: str, error: _ErrorClass) -> None:
     """Reject NUL and lone surrogates, which PostgreSQL cannot store (`spec/actor.md`)."""
     if "\x00" in value:
@@ -66,7 +81,8 @@ def _check_text(value: str, where: str, error: _ErrorClass) -> None:
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:
-        _fail(error, f"{where} must not contain a lone surrogate")
+        # `from None`: the chained error's `object` would hold the value.
+        raise error(f"{where} must not contain a lone surrogate") from None
 
 
 def _non_empty_text(value: object, where: str, error: _ErrorClass) -> str:
@@ -101,7 +117,7 @@ def _key(key: object, where: str, error: _ErrorClass) -> str:
     try:
         key.encode("utf-8")
     except UnicodeEncodeError:
-        _fail(error, f"{where} has a key that contains a lone surrogate")
+        raise error(f"{where} has a key that contains a lone surrogate") from None
     return str.__str__(key)
 
 
@@ -190,6 +206,9 @@ class Principal:
     tenant: str | None = None
     extra: Mapping[str, JSONValue] = field(default_factory=dict, hash=False)
 
+    def __repr__(self) -> str:
+        return _redacted_repr(self, ("type", "id", "tenant", "extra"))
+
     def __post_init__(self) -> None:
         where = "actor.onBehalfOf"
         object.__setattr__(self, "type", _actor_type(self.type, where))
@@ -238,6 +257,9 @@ class Actor:
     on_behalf_of: Principal | None = None
     tenant: str | None = None
     extra: Mapping[str, JSONValue] = field(default_factory=dict, hash=False)
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self, ("type", "id", "on_behalf_of", "tenant", "extra"))
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "type", _actor_type(self.type, "actor"))
@@ -347,6 +369,9 @@ class Context:
     ip: str | None = None
     user_agent: str | None = None
     extra: Mapping[str, JSONValue] = field(default_factory=dict, hash=False)
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self, ("request_id", "source", "ip", "user_agent", "extra"))
 
     def __post_init__(self) -> None:
         names = ("request_id", "source", "ip", "user_agent")

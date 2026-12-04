@@ -366,7 +366,7 @@ def test_scope_is_immutable_and_built_only_by_the_sdk() -> None:
         del scope.comment
     assert scope == Scope.from_payload({"type": "user", "id": "usr_42"})
     assert hash(scope) == hash(Scope.build(Actor.user("usr_42")))
-    assert repr(scope).startswith("Scope(actor=Actor(type='user', id='usr_42'")
+    assert repr(scope) == "Scope(actor=Actor(type='user', id=...), context=None)"
 
 
 def test_string_subclasses_are_stored_as_str() -> None:
@@ -410,3 +410,35 @@ def test_public_names() -> None:
     for name in auditstream.__all__:
         assert hasattr(auditstream, name), name
     assert set(errors.__all__) <= set(auditstream.__all__) | {"ErrorCode"}
+
+
+def test_repr_leaves_out_actor_values() -> None:
+    # F-060: an application log of repr(scope) gets no actor value (spec/actor.md, privacy rule).
+    actor = Actor.user(
+        "usr_SECRET",
+        tenant="org_SECRET",
+        on_behalf_of=Principal("user", "usr_SECRET", extra={"email": "SECRET@example.com"}),
+        extra={"email": "SECRET@example.com"},
+    )
+    context = Context(request_id="req_SECRET", ip="203.0.113.7", user_agent="SECRET/1.0")
+    scope = Scope.build(actor, context)
+    for text in (repr(scope), repr(actor), repr(context), repr(actor.on_behalf_of)):
+        assert "SECRET" not in text, text
+        assert "203.0.113.7" not in text, text
+    assert repr(actor) == (
+        "Actor(type='user', id=..., on_behalf_of=Principal(type='user', id=..., extra=...),"
+        " tenant=..., extra=...)"
+    )
+    assert repr(context) == "Context(request_id=..., ip=..., user_agent=...)"
+
+
+@pytest.mark.parametrize("extra", [None, {"x": {"SECRET\udc80": 1}}], ids=["value", "key"])
+def test_lone_surrogate_error_does_not_chain_the_value(extra: dict[str, Any] | None) -> None:
+    # F-060: the message never carries the value (errors.py), and no chained
+    # UnicodeEncodeError carries it in its `object`.
+    with pytest.raises(InvalidActorError) as caught:
+        Actor.user("SECRET\udc80" if extra is None else "usr_42", extra=extra)
+    error = caught.value
+    assert "SECRET" not in str(error)
+    assert error.__cause__ is None
+    assert error.__suppress_context__
