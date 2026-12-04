@@ -125,10 +125,17 @@ jobs:
           echo "AUDITSTREAM_ENGINE_BIN=$RUNNER_TEMP/$name/auditstream" >>"$GITHUB_ENV"
       - run: scripts/ci/postgresql.sh "${{ matrix.pg }}" "${{ matrix.pooler }}"
       - if: matrix.inherit != '1'
-        run: uv run --no-sync python -m pytest tests/conformance tests/integration
+        run: |
+          uv run --no-sync python -m pytest tests/conformance tests/integration \
+            --junitxml="$RUNNER_TEMP/junit.xml"
         env:
           # The sqlalchemy_line fixture fails the job when SQLAlchemy is not on this line.
           AUDITSTREAM_TEST_SQLALCHEMY: ${{ matrix.sqlalchemy }}
+      # pytest's status is blind to a case that was not collected in this job (F-050): every
+      # transport conformance case must show as passed here, on each runner, in this job.
+      - name: Every transport conformance case passed in this job
+        if: ${{ !cancelled() && matrix.inherit != '1' }}
+        run: uv run --no-sync python scripts/ci/check_conformance.py "$AUDITSTREAM_SPEC_DIR" "$RUNNER_TEMP/junit.xml"
       - if: matrix.inherit == '1'
         run: |
           set -euo pipefail
