@@ -20,7 +20,7 @@ from auditstream.psycopg import AsyncAuditConnection, AuditConnection
 from auditstream.transport import decode_sql, retag_sql
 from tests.support import db
 from tests.support.db import Database
-from tests.support.tags import auditstream_keys
+from tests.support.tags import BAIT, TAG_ALICE, auditstream_keys, recorded_ids
 
 ALICE = {"type": "user", "id": "alice"}
 BOB = {"type": "user", "id": "bob"}
@@ -173,3 +173,32 @@ def test_psycopg2_refuses_a_template_inside_a_scope(database: Database) -> None:
         assert not isinstance(raised.value, UnsupportedQueryError)
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("fmt", ["plain", "literal"])
+def test_template_values_never_override_the_scope(database: Database, fmt: str) -> None:
+    """F-012: `ClientCursor` merges `{v}` and `{v:l}` values into the text client-side. Whatever
+    a value holds, the scope's tag stays last and alone and the scope's actor is recorded
+    (spec/transport.md, "Statements that already carry a tag")."""
+    run = str(uuid.uuid4())
+    with AuditConnection.connect(database.dsn, cursor_factory=ClientCursor) as conn:
+        cur = conn.cursor()
+        with audit.scope(ALICE):
+            for v in BAIT:
+                if fmt == "plain":
+                    cur.execute(
+                        t"INSERT INTO note (run, writer, body) VALUES ({run}, 'alice', {v})"
+                    )
+                else:
+                    cur.execute(
+                        t"INSERT INTO note (run, writer, body) VALUES ({run:l}, 'alice', {v:l})"
+                    )
+        sent = db.sent_queries(conn)
+        assert len(sent) == len(BAIT)
+        for text in sent:
+            assert text.endswith(TAG_ALICE), text
+            assert auditstream_keys(text) == 1, text
+        assert recorded_ids(db.changes(conn)) == ["alice"] * len(BAIT)
+        stored = db.rows(conn, "SELECT body FROM note WHERE run = %s ORDER BY id", (run,))
+        assert stored == [(value,) for value in BAIT]
+        conn.rollback()
