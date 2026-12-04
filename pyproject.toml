@@ -24,11 +24,13 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-# 3.2 adds RawCursor, which the conformance runner uses. sqlalchemy has no upper bound: 2.0 and
-# 2.1 are both supported and tested.
-psycopg = ["psycopg>=3.2"]
+# 3.2 adds RawCursor, which the conformance runner uses. psycopg and flask stop before the next
+# major: the no-prepare guard, the template hook and the Flask extension rely on psycopg 3 and
+# Flask 3 behavior (tests/unit/test_dependency_bounds.py). sqlalchemy has no upper bound: 2.0
+# and 2.1 are both supported and tested.
+psycopg = ["psycopg>=3.2,<4"]
 sqlalchemy = ["sqlalchemy>=2.0.30"]
-flask = ["flask>=3.0"]
+flask = ["flask>=3.0,<4"]
 
 [project.urls]
 Homepage = "https://auditstream.dev"

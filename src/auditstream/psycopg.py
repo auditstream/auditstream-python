@@ -30,8 +30,8 @@ Open a pool at startup, outside any scope: its worker tasks or threads keep the 
 opened in and run `configure` there for every later connection (worker threads inherit it with
 Python 3.14 `thread_inherit_context`).
 
-Template strings (Python 3.14, psycopg 3.3 or newer): psycopg converts the template as it would
-without Auditstream, and the SQL text that results is tagged; its parameters are sent unchanged.
+Template strings (Python 3.14, psycopg 3.3): psycopg converts the template as it would without
+Auditstream, and the SQL text that results is tagged; its parameters are sent unchanged.
 """
 
 from __future__ import annotations
@@ -96,10 +96,14 @@ else:
         return False
 
 
+# The psycopg minors whose `_convert_query` step the template tests run against.
+_TESTED_PSYCOPG = frozenset({(3, 3)})
+
+
 def _hook_available() -> bool:
-    """psycopg turns a template into SQL text in `_convert_query(query, params)` (3.3 or newer).
-    It is not public API: when it is missing or changed, a template inside a scope raises
-    `UnsupportedQueryError` rather than going out untagged."""
+    """psycopg 3.3 turns a template into SQL text in `_convert_query(query, params)`. It is not
+    public API: with another minor, or when it is missing or changed, a template inside a scope
+    raises `UnsupportedQueryError` rather than going out untagged."""
     if sys.version_info < (3, 14):
         return False
     try:
@@ -107,7 +111,7 @@ def _hook_available() -> bool:
     except ValueError:
         return False
     hook = getattr(Cursor, "_convert_query", None)
-    if (major, minor) < (3, 3) or hook is None:
+    if (major, minor) not in _TESTED_PSYCOPG or hook is None:
         return False
     return list(inspect.signature(hook).parameters) == ["self", "query", "params"]
 
@@ -206,8 +210,8 @@ _pending: ContextVar[_Pending | None] = ContextVar("auditstream_pending_template
 def _require_hook(scope: Scope | None) -> None:
     if scope is not None and not _TEMPLATE_HOOK:
         raise UnsupportedQueryError(
-            "a template string query needs psycopg 3.3 or newer with its query conversion "
-            "step, which this psycopg does not have; pass the query as str or sql.SQL"
+            "a template string query needs psycopg 3.3 with its query conversion step, which "
+            "this psycopg does not have; pass the query as str or sql.SQL"
         )
 
 
