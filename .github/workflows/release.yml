@@ -42,8 +42,8 @@ jobs:
           [ "$TAG" = "v$version" ] || { echo "tag $TAG, pyproject.toml version $version"; exit 1; }
 
   publish:
-    # The wheel and sdist that the wheel job of ci.yml built and tested, uploaded as `dist`. No
-    # `if:` here: publish runs only when ci and verify both passed.
+    # The wheel and sdist that the dist job of ci.yml built and its wheel job tested (artifact
+    # `dist`). No `if:` here: publish runs only when ci and verify both passed.
     needs: [ci, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 10

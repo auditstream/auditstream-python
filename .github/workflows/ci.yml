@@ -151,7 +151,10 @@ jobs:
         if: always()
         run: uv run --no-sync python scripts/ci/check_prepared.py "$POSTGRESQL_LOG"
 
-  wheel:
+  # The wheel and sdist that release.yml publishes. This job runs the hashed uv, the hashed build
+  # backend and the standard library only, and uploads before anything else can touch the files:
+  # the tests below install unhashed packages (pytest), so they run in another job (F-058).
+  dist:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -164,6 +167,30 @@ jobs:
       - run: |
           uv build --build-constraints scripts/ci/build-constraints.txt --require-hashes \
             --out-dir "$RUNNER_TEMP/dist"
+      # F-059: the tests need the repository, so the sdist leaves them out (pyproject.toml).
+      - run: python3 scripts/ci/check_sdist.py "$RUNNER_TEMP"/dist/*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  wheel:
+    needs: [dist]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/ci/install-uv.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist/
       - name: Install the bare wheel in a clean venv, check the core, then add its extras
         run: |
           set -euo pipefail
@@ -194,13 +221,3 @@ jobs:
             env -u PYTHONPATH PYTHONSAFEPATH=1 "$RUNNER_TEMP/venv-$python/bin/python" -m pytest \
               -p no:cacheprovider -q --rootdir "$run" -o addopts="" smoke_tests
           done
-      # F-059: the tests need the repository, so the sdist leaves them out (pyproject.toml).
-      - run: python3 scripts/ci/check_sdist.py "$RUNNER_TEMP"/dist/*.tar.gz
-      # On a release tag (release.yml calls this workflow), the files tested above are the ones
-      # published: the release builds nothing itself.
-      - if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dist
-          path: ${{ runner.temp }}/dist/
-          if-no-files-found: error

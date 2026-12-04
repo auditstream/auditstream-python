@@ -39,19 +39,46 @@ def test_release_publishes_only_after_the_full_ci() -> None:
     assert "fetch-depth: 0" in verify
 
 
+def _jobs(text: str) -> dict[str, str]:
+    jobs = text[text.index("\njobs:\n") :]
+    return {name: _job_block(text, name) for name in re.findall(r"(?m)^  ([\w-]+):$", jobs)}
+
+
 def test_release_publishes_the_files_ci_tested() -> None:
-    # The wheel job of ci.yml uploads, on a tag, the dist it built and tested; release.yml builds
-    # nothing and publishes that artifact.
+    # The dist job of ci.yml uploads what it built, the wheel job tests that artifact, and
+    # release.yml builds nothing and publishes it.
     release = RELEASE.read_text(encoding="utf-8")
-    wheel = _job_block(CI.read_text(encoding="utf-8"), "wheel")
-    upload = wheel[wheel.rindex("      - if: startsWith(github.ref, 'refs/tags/v')") :]
-    assert "uses: actions/upload-artifact@" in upload
-    assert "name: dist" in upload
-    assert "path: ${{ runner.temp }}/dist/" in upload
+    jobs = _jobs(CI.read_text(encoding="utf-8"))
+    assert "uses: actions/upload-artifact@" in jobs["dist"]
+    assert "path: ${{ runner.temp }}/dist/" in jobs["dist"]
+    assert re.search(r"(?m)^    needs: \[dist\]$", jobs["wheel"])
+    assert "uses: actions/download-artifact@" in jobs["wheel"]
     assert "uv build" not in release
     publish = _job_block(release, "publish")
     assert "uses: actions/download-artifact@" in publish
     assert "name: dist" in publish
+
+
+def test_the_published_files_meet_only_hashed_code() -> None:
+    # F-058: the job that uploads `dist` runs nothing unhashed between the build and the upload:
+    # no pip or uv install, no pytest, no third-party action but checkout and upload-artifact.
+    uploaders = {
+        name: job
+        for name, job in _jobs(CI.read_text(encoding="utf-8")).items()
+        if "uses: actions/upload-artifact@" in job and "name: dist" in job
+    }
+    assert list(uploaders) == ["dist"]
+    job = uploaders["dist"]
+    assert not re.search(r"pip|pytest|uvx|uv (sync|run|venv|tool|add)|curl|wget", job)
+    actions = {a.split("@")[0] for a in re.findall(r"uses: (\S+)", job)}
+    assert actions == {"actions/checkout", "actions/upload-artifact"}
+    runs = [line.strip() for line in re.findall(r"(?m)^      - run: (.*)$", job)]
+    assert runs == [
+        "scripts/ci/install-uv.sh",
+        "|",
+        'python3 scripts/ci/check_sdist.py "$RUNNER_TEMP"/dist/*.tar.gz',
+    ]
+    assert BUILD in job
 
 
 def test_ci_is_callable_when_release_relies_on_it() -> None:
