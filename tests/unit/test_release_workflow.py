@@ -76,7 +76,7 @@ def test_the_published_files_meet_only_hashed_code() -> None:
     assert runs == [
         "scripts/ci/install-uv.sh",
         "|",
-        'python3 scripts/ci/check_sdist.py "$RUNNER_TEMP"/dist/*.tar.gz',
+        'python3 scripts/ci/check_dist.py "$RUNNER_TEMP"/dist/*',
     ]
     assert BUILD in job
 
