@@ -7,8 +7,9 @@ escapes and continuation, and every `'…'` when `standard_conforming_strings` i
 identifiers, dollar-quoted strings, nested block comments and `--` comments, so a comment-like
 text inside any of them never counts as a comment ("Comment placement and grammar").
 
-A string, quoted identifier or comment that never closes runs to the end of the text: such a
-statement fails on the server whatever follows it.
+A string, quoted identifier or comment that never closes runs to the end of the text, and the
+scan says when the text ends inside a quoted token: a `'` appended there would close a string,
+so encoders refuse such text rather than tag it (F-004).
 
 Python indexes a `str` by code point, which is what PostgreSQL's `right(…, 4096)` counts in a
 UTF-8 database, so offsets here are those of the reader too.
@@ -26,6 +27,7 @@ __all__ = [
     "TailInfo",
     "has_marker",
     "in_tail_window",
+    "may_end_in_quote",
     "may_end_with_run",
     "scan_tail",
 ]
@@ -74,6 +76,8 @@ class TailInfo(NamedTuple):
     #: The last thing before the end (ignoring whitespace and `;`) is the last block comment of
     #: `run`, not a `--` comment.
     ends_with_block: bool
+    #: The text ends inside a string, quoted identifier or dollar quote that never closes.
+    ends_in_quote: bool
 
 
 def _is_ident_start(ch: str) -> bool:
@@ -141,9 +145,9 @@ def _quote_continues(sql: str, after: int) -> int | None:
     return None
 
 
-def _escape_string_end(sql: str, quote: int) -> int:
+def _escape_string_end(sql: str, quote: int) -> int | None:
     """The end of a string with backslash escapes (`E'…'`, or `'…'` when
-    `standard_conforming_strings` is off) whose opening `'` is at `quote`."""
+    `standard_conforming_strings` is off) whose opening `'` is at `quote`; `None` if open."""
     length = len(sql)
     position = quote + 1
     while position < length:
@@ -159,23 +163,24 @@ def _escape_string_end(sql: str, quote: int) -> int:
             if continued is None:
                 return position + 1
             position = continued
-    return length
+    return None
 
 
-def _quoted_end(sql: str, start: int, quote: str) -> int:
-    """The end of `'…'` or `"…"` at `start`, where a doubled quote stands for itself."""
+def _quoted_end(sql: str, start: int, quote: str) -> int | None:
+    """The end of `'…'` or `"…"` at `start`, where a doubled quote stands for itself; `None`
+    when it never closes."""
     position = start + 1
     while True:
         found = sql.find(quote, position)
         if found == -1:
-            return len(sql)
+            return None
         if sql.startswith(quote, found + 1):
             position = found + 2
         else:
             return found + 1
 
 
-def _string_end(sql: str, quote: int, standard_conforming_strings: bool) -> int:
+def _string_end(sql: str, quote: int, standard_conforming_strings: bool) -> int | None:
     prefix = sql[quote - 1] if quote else ""
     has_prefix = quote > 0 and _starts_token(sql, quote - 1)
     if prefix in "eE" and has_prefix:
@@ -186,8 +191,9 @@ def _string_end(sql: str, quote: int, standard_conforming_strings: bool) -> int:
     return _escape_string_end(sql, quote)
 
 
-def _token_end(sql: str, index: int, standard_conforming_strings: bool) -> int:
-    """The end of the token at `index`, which is not whitespace, `;` or a comment."""
+def _token_end(sql: str, index: int, standard_conforming_strings: bool) -> int | None:
+    """The end of the token at `index`, which is not whitespace, `;` or a comment; `None` for
+    a quoted token that never closes."""
     ch = sql[index]
     if ch == "'":
         return _string_end(sql, index, standard_conforming_strings)
@@ -198,7 +204,7 @@ def _token_end(sql: str, index: int, standard_conforming_strings: bool) -> int:
         if tag is None:
             return index + 1  # `$1`, or a `$` inside an identifier
         close = sql.find(tag.group(), tag.end())
-        return len(sql) if close == -1 else close + len(tag.group())
+        return None if close == -1 else close + len(tag.group())
     if ch in "/-":
         return index + 1
     match = _ORDINARY.match(sql, index)
@@ -237,8 +243,11 @@ def scan_tail(sql: str, *, standard_conforming_strings: bool = True) -> TailInfo
             if run:
                 run = []
             ends_with_block = False
-            position = _token_end(sql, position, standard_conforming_strings)
-    return TailInfo(run, ends_in_line_comment, ends_with_block)
+            end = _token_end(sql, position, standard_conforming_strings)
+            if end is None:
+                return TailInfo(run, False, False, ends_in_quote=True)
+            position = end
+    return TailInfo(run, ends_in_line_comment, ends_with_block, ends_in_quote=False)
 
 
 def in_tail_window(sql: str, index: int) -> bool:
@@ -250,6 +259,12 @@ def has_marker(sql: str) -> bool:
     """`auditstream='` occurs in the last 8,192 characters: a cheap test, before any scan,
     of whether the statement may carry a tag near its end."""
     return sql.find(_MARKER, max(0, len(sql) - 2 * TAIL_WINDOW)) != -1
+
+
+def may_end_in_quote(sql: str) -> bool:
+    """A cheap test, before any scan: `False` means the text holds no `'`, `"` or `$`, so it
+    cannot end inside a string, quoted identifier or dollar quote."""
+    return "'" in sql or '"' in sql or "$" in sql
 
 
 def may_end_with_run(sql: str) -> bool:

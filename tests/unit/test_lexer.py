@@ -14,6 +14,7 @@ from auditstream._lexer import (
     CommentSpan,
     has_marker,
     in_tail_window,
+    may_end_in_quote,
     may_end_with_run,
     scan_tail,
 )
@@ -31,8 +32,8 @@ def bodies(sql: str, *, standard_conforming_strings: bool = True) -> list[str]:
 
 
 def test_no_comment() -> None:
-    assert scan_tail("SELECT 1") == ([], False, False)
-    assert scan_tail("") == ([], False, False)
+    assert scan_tail("SELECT 1") == ([], False, False, False)
+    assert scan_tail("") == ([], False, False, False)
 
 
 def test_a_trailing_comment_and_its_span() -> None:
@@ -70,13 +71,13 @@ def test_a_later_statement_ends_the_run() -> None:
 
 def test_line_comment_at_the_end() -> None:
     info = scan_tail("SELECT 1 -- note")
-    assert info == ([], True, False)
+    assert info == ([], True, False, False)
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"])
 def test_line_comment_ended_by_a_line_break(newline: str) -> None:
     info = scan_tail(f"SELECT 1 -- note{newline}")
-    assert info == ([], False, False)
+    assert info == ([], False, False, False)
 
 
 def test_carriage_return_ends_a_line_comment() -> None:
@@ -87,7 +88,7 @@ def test_carriage_return_ends_a_line_comment() -> None:
 
 def test_block_comment_inside_a_line_comment_is_text() -> None:
     sql = f"SELECT 1 -- {TAG}"
-    assert scan_tail(sql) == ([], True, False)
+    assert scan_tail(sql) == ([], True, False, False)
 
 
 def test_line_comments_inside_the_run() -> None:
@@ -100,7 +101,7 @@ def test_line_comments_inside_the_run() -> None:
 
 def test_line_comment_after_an_operator() -> None:
     # PostgreSQL ends an operator where `--` starts: `+--` is `+` and a comment.
-    assert scan_tail("SELECT 1 +-- x") == ([], True, False)
+    assert scan_tail("SELECT 1 +-- x") == ([], True, False, False)
 
 
 def test_single_dash_and_slash_are_tokens() -> None:
@@ -189,7 +190,7 @@ def test_unicode_and_national_strings_lex_as_plain_quotes() -> None:
 
 
 def test_unterminated_string_runs_to_the_end() -> None:
-    assert scan_tail(f"SELECT 'open {TAG}") == ([], False, False)
+    assert scan_tail(f"SELECT 'open {TAG}") == ([], False, False, True)
 
 
 def test_backslash_before_a_line_comment_depends_on_the_setting() -> None:
@@ -241,9 +242,9 @@ def test_escape_string_doubling_and_continuation_hide_a_line_comment() -> None:
 
 
 def test_unterminated_escape_string_runs_to_the_end() -> None:
-    assert scan_tail(f"SELECT E'open\\' {TAG}") == ([], False, False)
+    assert scan_tail(f"SELECT E'open\\' {TAG}") == ([], False, False, True)
     # No `'` after the line break: the string ended, and the `--` comment is a real one.
-    assert scan_tail("SELECT E'a'\n -- open") == ([], True, False)
+    assert scan_tail("SELECT E'a'\n -- open") == ([], True, False, False)
 
 
 # Quoted identifiers
@@ -255,7 +256,7 @@ def test_quoted_identifier_hides_a_comment() -> None:
 
 
 def test_unterminated_quoted_identifier_runs_to_the_end() -> None:
-    assert scan_tail(f'SELECT "open {TAG}') == ([], False, False)
+    assert scan_tail(f'SELECT "open {TAG}') == ([], False, False, True)
 
 
 # Dollar quoting
@@ -310,7 +311,7 @@ def test_comment_right_after_a_dollar_quote_or_an_operator_is_the_run(sql: str) 
 
 
 def test_unterminated_dollar_quote_runs_to_the_end() -> None:
-    assert scan_tail(f"SELECT $x$ open {TAG}") == ([], False, False)
+    assert scan_tail(f"SELECT $x$ open {TAG}") == ([], False, False, True)
 
 
 # Placeholders and other tokens
@@ -378,3 +379,39 @@ def test_may_end_with_run_holds_whenever_a_run_or_line_comment_ends_the_text() -
         info = scan_tail(sql)
         assert info.run or info.ends_in_line_comment
         assert may_end_with_run(sql), sql
+
+
+# Text that ends inside a quoted token (F-004): encoders refuse it rather than append a tag.
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 'abc",
+        "SELECT 'it''s",
+        "SELECT E'a\\'",
+        "SELECT E'a'\n'b",
+        "SELECT U&'abc",
+        "SELECT X'0f",
+        'SELECT "abc',
+        "SELECT $$abc",
+        "SELECT $q$abc $$",
+        "SELECT 1 /*c='1'*/ 'abc */",
+    ],
+)
+def test_text_ending_inside_a_quoted_token(sql: str) -> None:
+    assert may_end_in_quote(sql)
+    assert scan_tail(sql) == ([], False, False, True)
+
+
+def test_backslash_escapes_an_ending_quote_only_when_the_setting_is_off() -> None:
+    assert scan_tail("SELECT 'a\\'", standard_conforming_strings=False).ends_in_quote
+    assert not scan_tail("SELECT 'a\\'").ends_in_quote
+
+
+@pytest.mark.parametrize(
+    "sql", ["SELECT 'abc'", "SELECT 'it''s'", 'SELECT "a"', "SELECT $$a$$", "SELECT $1", "SELECT 1"]
+)
+def test_text_ending_after_a_closed_quote(sql: str) -> None:
+    assert not scan_tail(sql).ends_in_quote
+    assert may_end_in_quote(sql) is (sql != "SELECT 1")
