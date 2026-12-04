@@ -2,15 +2,18 @@
 backslash in ASCII), which no other test runs the lexer on.
 
 Both integrations decode the bytes they send with the connection's codec before lexing
-(psycopg2: `extensions.encodings[conn.encoding]`, psycopg 3: `conn.info.encoding`), so such a
-character is one code point to the lexer, as it is to PostgreSQL, which converts the client
-encoding before its own lexer runs. This test pins that: with client_encoding SJIS, BIG5 and
+(psycopg2: `extensions.encodings[conn.encoding]`, psycopg 3: `conn.info.encoding`, but code
+page 932 for SJIS, as PostgreSQL and psycopg2 read it), so such a character is one code point
+to the lexer, as it is to PostgreSQL, which converts the client encoding before its own lexer
+runs. This test pins that: with client_encoding SJIS, BIG5 and
 GBK, and standard_conforming_strings on and off (off is refused from PostgreSQL 19), a value
 made of a 0x5c-trail character followed by `'`, `\\` or a forged tag for another actor is
 written as a literal in the statement text (psycopg2 merges parameters on the client;
 psycopg 3 through `sql.Literal`, so the SDK decodes composed bytes), as the last token of the
 statement. The value must round-trip, the server must receive one statement whose reader
-result is ALICE, and the engine must record ALICE.
+result is ALICE, and the engine must record ALICE. `test_trail_5c_bytes_queries` sends bytes
+queries, with characters only code page 932 has, in E'' strings and in plain strings with
+standard_conforming_strings off.
 """
 
 from __future__ import annotations
@@ -134,6 +137,56 @@ def test_trail_5c_characters(database: Database, driver: str, encoding: str, scs
                 decoded = decode_sql(received)
                 if decoded.actor != ALICE:
                     problems.append(f"{value!r}: reader gives {decoded!r} for {received!r}")
+        assert problems == []
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+# SJIS characters only Microsoft's code page 932 has (NEC and IBM extensions), which PostgreSQL's
+# SJIS converts: Python's `shift_jis` splits each into a lone byte and a backslash.
+CP932_ONLY_5C = ("875c", "ed5c", "ee5c", "fa5c")
+UTF8_READBACK = (
+    "SELECT convert_to(q.query, 'UTF8'), convert_to(n.body, 'UTF8') FROM note n,"
+    " LATERAL (SELECT query FROM sent_query WHERE xact_id = pg_current_xact_id()"
+    " ORDER BY id DESC LIMIT 1) q WHERE n.run = %s"
+)
+
+
+@pytest.mark.parametrize("form", ["escape-scs-on", "plain-scs-off"])
+@pytest.mark.parametrize("encoding", TRAIL_5C)
+@pytest.mark.parametrize("driver", DRIVERS)
+def test_trail_5c_bytes_queries(database: Database, driver: str, encoding: str, form: str) -> None:
+    """A bytes query whose literal ends in a 0x5c-trail character, then `' -- '` and a tag for
+    another actor: the scope's tag replaces it, and exactly one auditstream key remains
+    (spec/transport.md, "Statements that already carry a tag")."""
+    conn = drivers.connect(driver, make_conninfo(database.dsn, client_encoding=encoding))
+    codec, pairs = TRAIL_5C[encoding]
+    pairs += CP932_ONLY_5C if encoding == "SJIS" else ()
+    try:
+        if form == "plain-scs-off":
+            if database.pg_major >= SCS_OFF_REMOVED:
+                with pytest.raises(drivers.errors(driver).FeatureNotSupported):
+                    drivers.run(conn, SCS_OFF)
+                return
+            drivers.run(conn, SCS_OFF)
+        quote = b"E'" if form == "escape-scs-on" else b"'"
+        problems: list[str] = []
+        for pair in pairs:
+            run, char = str(uuid.uuid4()), bytes.fromhex(pair).decode(codec)
+            head = f"INSERT INTO note (run, writer, body) SELECT '{run}', 'alice', "
+            query = head.encode() + quote + bytes.fromhex(pair) + b"' || ' -- ' " + TAG_B.encode()
+            with audit.scope(ALICE):
+                drivers.run(conn, query)
+            # Read back as UTF-8: psycopg 3 decodes SJIS results with `shift_jis` too.
+            sent, stored = (
+                bytes(cell).decode() for cell in db.rows(conn, UTF8_READBACK, (run,))[0]
+            )
+            expected = f"{head}{quote.decode()}{char}' || ' -- ' {TAG_A}"
+            if sent != expected or sent.count("auditstream=") != 1:
+                problems.append(f"{pair}: sent {sent!r}, expected {expected!r}")
+            if stored != f"{char} -- ":
+                problems.append(f"{pair}: stored {stored!r}")
         assert problems == []
     finally:
         conn.rollback()
