@@ -565,3 +565,53 @@ def test_scopes_of_different_actors_or_contexts_differ() -> None:
     assert alice == Scope.build(Actor.user("a"))
     assert hash(alice) == hash(Scope.build({"type": "user", "id": "a"}))
     assert alice != alice.json
+
+
+# Reserved extra keys, per object (F-010)
+
+# The nine names that DESIGN 1.2 lists as known keys.
+ALL_KNOWN_KEYS = ("type", "id", "onBehalfOf", "tenant", "context", "requestId", "source", "ip")
+ALL_KNOWN_KEYS += ("userAgent",)
+OWN_KEYS: dict[str, tuple[Any, type[Exception], set[str]]] = {
+    # object: (build with extra, error class, the keys the object sets itself)
+    "actor": (
+        lambda extra: Actor.user("u", extra=extra),
+        InvalidActorError,
+        {"type", "id", "onBehalfOf", "tenant", "context"},
+    ),
+    "on-behalf-of": (
+        lambda extra: Principal("user", "u", extra=extra),
+        InvalidActorError,
+        {"type", "id", "tenant", "onBehalfOf"},
+    ),
+    "context": (
+        lambda extra: Context(extra=extra),
+        InvalidContextError,
+        {"requestId", "source", "ip", "userAgent"},
+    ),
+}
+
+
+@pytest.mark.parametrize("key", ALL_KNOWN_KEYS)
+@pytest.mark.parametrize("obj", OWN_KEYS)
+def test_extra_reserves_only_the_keys_of_its_own_object(obj: str, key: str) -> None:
+    # F-010: spec/transport.md "Unknown keys in actor, onBehalfOf, and context MUST remain
+    # permitted", as the TypeScript SDK's per-object sets do (transport.ts KNOWN_ACTOR_KEYS,
+    # KNOWN_NESTED_ACTOR_KEYS, KNOWN_CONTEXT_KEY_SET). A key known to another object is an
+    # unknown key here, so no key is ever written twice in one object.
+    build, error, own = OWN_KEYS[obj]
+    if key in own:
+        with pytest.raises(error, match=f"must not hold the key '{key}'"):
+            build({key: "x"})
+    else:
+        assert build({key: "x"}).to_dict()[key] == "x"
+
+
+def test_a_context_may_hold_unknown_keys_named_like_actor_keys() -> None:
+    # F-010: the reader takes the actor type only from the top level and onBehalfOf.
+    payload = {"type": "user", "id": "a", "context": {"type": "service", "id": "s"}}
+    scope = Scope.from_payload(payload)
+    assert scope.json == '{"type":"user","id":"a","context":{"id":"s","type":"service"}}'
+    decoded = decode_sql("SELECT 1 " + scope.comment)
+    assert decoded.actor == {"type": "user", "id": "a"}
+    assert decoded.context == {"type": "service", "id": "s"}
