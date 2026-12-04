@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from auditstream.transport import Decoded, DecodedJSON, decode_sql
-from tests.support import db
+from tests.support import db, env
 from tests.support.db import Database
 
 USR_42 = "eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0"
@@ -90,6 +90,12 @@ CASES = {
     "smallest-scale": number("1e-16383"),
     "scale-overflow": number("1e-16384"),
     "huge-exponent": number("1e1073741823"),
+    # F-073: a zero at the exponent limit; see PG15_REJECTS.
+    "zero-at-exponent-limit": number("0e1073741823"),
+    "zero-fraction-at-exponent-limit": number("0.0e1073741823"),
+    "negative-zero-at-exponent-limit": number("-0E1073741823"),
+    "zero-past-exponent-limit": number("0e1073741824"),
+    "zero-at-negative-exponent-limit": number("0e-1073741823"),
     "negative-zero": number("-0.0"),
     # F-072: the numeric limits, sign, point and zero.
     "f072-10e131071": number("10e131071"),
@@ -119,6 +125,14 @@ CASES = {
     ),
 }
 
+# PostgreSQL 15's `numeric_in` rejects an exponent of 1073741823 (INT_MAX / 2) even for a
+# zero; 16 to 19 accept it, and `decode_sql` reads as they do.
+PG15_REJECTS = {
+    "zero-at-exponent-limit",
+    "zero-fraction-at-exponent-limit",
+    "negative-zero-at-exponent-limit",
+}
+
 
 def _decimal_json(text: str | None) -> DecodedJSON:
     if text is None:
@@ -140,11 +154,15 @@ def recorded(conn: Any, sql: str) -> Decoded:
     return Decoded(_decimal_json(actor), _decimal_json(context), source)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("sql", CASES.values(), ids=CASES.keys())
-def test_decode_sql_matches_the_engine(database: Database, sql: str) -> None:
+@pytest.mark.parametrize(("name", "sql"), CASES.items(), ids=CASES.keys())
+def test_decode_sql_matches_the_engine(database: Database, name: str, sql: str) -> None:
     with db.connect(database.dsn) as conn:
         try:
-            assert decode_sql(sql) == recorded(conn, sql)
+            if name in PG15_REJECTS and env.pg_major() == 15:
+                assert decode_sql(sql).actor_source == "comment"
+                assert recorded(conn, sql) == Decoded(None, None, "invalid")
+            else:
+                assert decode_sql(sql) == recorded(conn, sql)
         finally:
             conn.rollback()
 
