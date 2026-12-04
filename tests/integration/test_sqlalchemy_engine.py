@@ -101,3 +101,39 @@ def test_sqlalchemy_is_on_the_line_the_run_asks_for(sqlalchemy_line: str) -> Non
     """The `sqlalchemy_line` fixture fails a run on the wrong SQLAlchemy line; every SQLAlchemy
     database test uses it."""
     assert sqlalchemy_line == sqlalchemy.__version__
+
+
+# F-023 (item 308-27): pools other than the default QueuePool. Each checkout commits and returns
+# the connection (reset on return runs), pool_pre_ping pings at checkout and NullPool opens a new
+# connection each time: no actor survives from one checkout to the next, none is bound at one.
+POOLS: dict[str, dict[str, Any]] = {
+    "queue-pre-ping": {"pool_size": 1, "max_overflow": 0, "pool_pre_ping": True},
+    "queue-reset-rollback": {"pool_size": 1, "max_overflow": 0, "pool_reset_on_return": "rollback"},
+    "null": {"poolclass": sqlalchemy.pool.NullPool},
+}
+BOB = {"type": "user", "id": "bob"}
+
+
+@pytest.mark.parametrize("pool", POOLS)
+@pytest.mark.parametrize("driver", DRIVERS)
+def test_f023_pools_carry_no_actor_between_checkouts(
+    database: Database, driver: str, pool: str
+) -> None:
+    run = str(uuid.uuid4())
+    actors = {"alice": ALICE, "bob": BOB}
+    sa_engine = instrument_engine(engine(driver, database.dsn, **POOLS[pool]))
+    try:
+        for writer in ("alice", None, "bob", None, "alice"):
+            with sa_engine.connect() as connection:
+                if writer is None:
+                    connection.execute(INSERT, {"run": run, "writer": None})
+                else:
+                    with audit.scope(actors[writer]):
+                        connection.execute(INSERT, {"run": run, "writer": writer})
+                connection.commit()
+            with audit.scope(BOB), sa_engine.connect():
+                pass  # a checkout under a scope binds nothing for the next one
+    finally:
+        sa_engine.dispose()
+    with db.connect(database.dsn) as conn:
+        assert db.misattributed(conn, run, 5, actors.__getitem__) == []
