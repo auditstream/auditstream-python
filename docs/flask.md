@@ -39,10 +39,15 @@ given to `init_app` replace the constructor's for that app.
 
 - `actor(request)` returns an `Actor`, its JSON mapping, or `None` for a request without an
   actor. It runs in an app-level `before_request` function appended after those already
-  registered, so initialize `Auditstream` after the authentication extensions it reads. Flask
-  runs blueprint `before_request` functions after every app-level one: when the resolver
-  returned `None` there, it is called again just before the view, after the blueprint hooks,
-  and the scope opens then. So authentication in a blueprint hook gives the actor to the view.
+  registered, so initialize `Auditstream` after the authentication extensions it reads.
+  `before_request` functions registered before the extension, `request_started` receivers and
+  URL value preprocessors run before it, so their writes carry no actor. An authentication hook
+  that also updates `user.last_seen` records that write with no actor; open
+  `audit.scope(actor)` around such a write to attribute it. Flask runs blueprint
+  `before_request` functions after every app-level one: when the resolver returned `None`
+  there, it is called again just before the view, after the blueprint hooks, and the scope
+  opens then. So authentication in a blueprint hook gives the actor to the view, but every
+  blueprint `before_request` function, the authenticating one included, writes with no actor.
 - `context(request)` returns a `Context` or `None` (the default: nothing is recorded). It runs
   only when there is an actor. Pass client-supplied IDs through `safe_request_id`: an unsafe one
   would make the request fail.

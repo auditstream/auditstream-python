@@ -21,6 +21,10 @@ actor, the resolver is called again just before the view (the extension wraps
 `required` check is made there. Initialize the extension after the authentication extensions
 whose user the resolver reads.
 
+What runs before the scope opens writes with no actor: `request_started` receivers, URL value
+preprocessors and `before_request` functions registered before the extension, and, when the
+actor comes from a blueprint hook, every blueprint `before_request` function.
+
 `copy_current_request_context` does not carry the scope: a copied function sees the request but
 runs under the scope current where it is called, none in a new thread or greenlet. Bind it first:
 `Thread(target=copy_current_request_context(audit.bind(fn)))`,
