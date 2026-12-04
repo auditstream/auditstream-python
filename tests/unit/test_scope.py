@@ -4,12 +4,12 @@ with and without `audit.bind`, asyncio tasks, and `set_config_value`."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
 import inspect
 import os
-import queue
 import subprocess
 import sys
-import threading
 from collections.abc import AsyncIterator, Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -17,7 +17,6 @@ from typing import Any
 import pytest
 
 from auditstream import SET_CONFIG_SQL, InvalidActorError, NoActiveScopeError, Scope, audit
-from auditstream._scope import _current
 
 ALICE = {"type": "user", "id": "alice"}
 BOB = {"type": "user", "id": "bob"}
@@ -188,74 +187,16 @@ def test_entering_an_active_manager_raises() -> None:
         assert actor_id() == "alice"
 
 
-def test_exit_out_of_order_raises_after_resetting_to_before_the_scope() -> None:
-    """Rule 4, hardened by 308-15 (F-017): the misordered exit raises after resetting, which
-    drops the scope left open above it; that scope's late exit raises and changes nothing."""
-    with audit.scope(ALICE):
-        outer, inner = audit.scope(BOB), audit.scope(CAROL)
-        outer.__enter__()
-        inner.__enter__()
-        with pytest.raises(RuntimeError, match="reverse order"):
-            outer.__exit__(None, None, None)
-        assert actor_id() == "alice"
-        with pytest.raises(RuntimeError, match="not active"):  # spent
-            outer.__exit__(None, None, None)
-        with pytest.raises(RuntimeError, match="reverse order"):  # dropped: no reset to bob
-            inner.__exit__(None, None, None)
-        assert actor_id() == "alice"
-    assert audit.current() is None
-
-
-def _unbound_job_keeping_a_paginator() -> None:
-    with audit.scope(BOB):  # `with` inside the work, as DESIGN 1.3 says; then the misuse
-        _paginator_kept_across_a_yield()
-
-
-def test_a_with_block_left_misordered_leaves_no_scope_in_an_executor_worker() -> None:
-    """F-017 review: an unbound job's own `with` raises and leaves its worker with no scope."""
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with pytest.raises(RuntimeError, match="reverse order"):
-            pool.submit(_unbound_job_keeping_a_paginator).result()
-        later = pool.submit(actor_id).result()
-        after_close = pool.submit(_close_kept).result()
-    assert (later, after_close) == (None, None)
-
-
-def test_a_with_block_left_misordered_leaves_no_scope_in_a_worker_loop() -> None:
-    """F-017 review: the same in a hand-written worker thread running jobs from a queue."""
-    jobs: queue.Queue[Callable[[], object] | None] = queue.Queue()
-    results: list[object] = []
-
-    def loop() -> None:
-        while (job := jobs.get()) is not None:
-            try:
-                results.append(job())
-            except RuntimeError as error:
-                results.append(str(error))
-
-    for job in (_unbound_job_keeping_a_paginator, actor_id, _close_kept, actor_id, None):
-        jobs.put(job)
-    worker = threading.Thread(target=loop)
-    worker.start()
-    worker.join()
-    assert results == ["scopes must exit in reverse order", None, None, None]
-
-
-def test_a_late_exit_leaves_a_scope_set_outside_the_activations_alone() -> None:
-    """308-15: a scope set and reset by hand (as Flask does for a hand-pushed request context)
-    is not an activation; a scope left open across it is not reset over its reset."""
-    token = _current.set(Scope.build(ALICE))  # the hand-pushed request's scope
-    page = _scope_held_across_a_yield(BOB)
-    next(page)
-    _current.reset(token)  # its teardown
+def test_exit_out_of_order_raises_and_does_not_reset() -> None:
+    outer, inner = audit.scope(ALICE), audit.scope(BOB)
+    outer.__enter__()
+    inner.__enter__()
     with pytest.raises(RuntimeError, match="reverse order"):
-        page.close()
-    assert audit.current() is None  # not alice, whose request ended
-
-
-def _scope_held_across_a_yield(actor: dict[str, str]) -> Generator[None]:
-    with audit.scope(actor):
-        yield
+        outer.__exit__(None, None, None)
+    assert actor_id() == "bob"
+    inner.__exit__(None, None, None)
+    outer.__exit__(None, None, None)
+    assert audit.current() is None
 
 
 def test_a_decorated_coroutine_left_misordered_raises_and_restores_its_caller() -> None:
@@ -369,6 +310,33 @@ def test_set_config_value() -> None:
 # F-017 (audit proof): a failed reverse-order exit must not leave its scope in a reused thread.
 
 
+@pytest.fixture
+def kept() -> Iterator[list[Generator[None]]]:
+    """Generators a test keeps open across a `yield` (the misuse), fresh for each test. Any left
+    is closed at teardown, where its out-of-order exit raises and changes nothing (rule 4)."""
+    pages: list[Generator[None]] = []
+    yield pages
+    for page in pages:
+        with contextlib.suppress(RuntimeError):
+            page.close()
+
+
+def _scope_held_across_a_yield(actor: dict[str, str]) -> Generator[None]:
+    with audit.scope(actor):  # the documented misuse: held across a `yield`
+        yield
+
+
+def _keep_paginator(
+    kept: list[Generator[None]], actor: dict[str, str] = ALICE
+) -> Callable[[], None]:
+    def job() -> None:
+        page = _scope_held_across_a_yield(actor)
+        next(page)
+        kept.append(page)  # kept alive for the next call
+
+    return job
+
+
 def _misordered_exits() -> None:
     outer, inner = audit.scope(ALICE), audit.scope(BOB)
     outer.__enter__()
@@ -376,37 +344,103 @@ def _misordered_exits() -> None:
     outer.__exit__(None, None, None)  # the programming error: rule 4 raises
 
 
-_KEPT: list[Generator[None]] = []
-
-
-def _paginator_kept_across_a_yield() -> None:
-    def paginator() -> Generator[None]:
-        with audit.scope(ALICE):  # the documented misuse: held across a `yield`
-            yield
-
-    page = paginator()
-    next(page)
-    _KEPT.append(page)  # kept alive for the next call
-
-
-def _close_kept() -> str | None:
+def _close_kept(kept: list[Generator[None]]) -> str | None:
     """Closes the kept generators where they run; their exit is out of order too."""
-    while _KEPT:
+    while kept:
         with pytest.raises(RuntimeError, match="reverse order"):
-            _KEPT.pop().close()
+            kept.pop().close()
     return actor_id()
 
 
-@pytest.mark.parametrize("buggy", [_misordered_exits, _paginator_kept_across_a_yield])
-def test_failed_reverse_order_exit_leaves_no_scope_in_a_reused_thread(buggy: Any) -> None:
+@pytest.mark.parametrize("misuse", ["misordered exits", "kept generator"])
+def test_failed_reverse_order_exit_leaves_no_scope_in_a_reused_thread(
+    misuse: str, kept: list[Generator[None]]
+) -> None:
     """F-017: the bound job's error is reported, then a later unbound job of the same worker
     thread, for anyone, runs with no actor; closing the kept generator later sets none either."""
+    buggy = _misordered_exits if misuse == "misordered exits" else _keep_paginator(kept)
     with ThreadPoolExecutor(max_workers=1) as pool:
         with pytest.raises(RuntimeError, match="reverse order"):
             pool.submit(audit.bind(buggy)).result()
         later = pool.submit(actor_id).result()
-        after_close = pool.submit(_close_kept).result()
+        after_close = pool.submit(_close_kept, kept).result()
     assert (later, after_close) == (None, None)
+
+
+def test_a_late_misordered_exit_leaves_another_jobs_live_scope_alone(
+    kept: list[Generator[None]],
+) -> None:
+    """F-017 review: a generator kept by a failed job bound under bob holds alice's scope, whose
+    token remembers bob. Closing it later, inside carol's job, raises and must leave carol's
+    scope current: resetting that token would bring back bob, an actor that already exited."""
+
+    def carol_job() -> list[str | None]:
+        seen = [actor_id()]
+        with pytest.raises(RuntimeError, match="reverse order"):
+            kept.pop().close()
+        return [*seen, actor_id()]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with audit.scope(BOB):
+            buggy = audit.bind(_keep_paginator(kept))
+        with pytest.raises(RuntimeError, match="reverse order"):
+            pool.submit(buggy).result()
+        with audit.scope(CAROL):
+            for_carol = audit.bind(carol_job)
+        assert pool.submit(for_carol).result() == ["carol", "carol"]
+        assert pool.submit(actor_id).result() is None
+
+
+@pytest.mark.parametrize("close", ["explicit", "collected"])
+def test_a_generator_leaked_unbound_closed_inside_another_jobs_with_leaves_it_alone(
+    close: str, kept: list[Generator[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-017 review round 3: two unbound jobs leak generators, bob's then alice's over it (the
+    documented misuse, DESIGN section 9 item 15). A later correct job closes alice's inside its
+    own `with audit.scope(carol)`: rule 4 raises and resets nothing, so carol stays carol. A
+    reset there would bring back bob: no reset of a manager can tell a leaked scope from a live
+    one, which is why only the call boundary of `_wrap` unwinds."""
+    unraisable: list[Any] = []
+    monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
+
+    def carol_job() -> list[str | None]:
+        with audit.scope(CAROL):
+            seen = [actor_id()]
+            page = kept.pop()
+            if close == "explicit":
+                with pytest.raises(RuntimeError, match="reverse order"):
+                    page.close()
+            else:
+                del page  # collected: its exit raises in a finalizer, unseen by this job
+                gc.collect()
+            return [*seen, actor_id()]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(_keep_paginator(kept, BOB)).result()
+        pool.submit(_keep_paginator(kept, ALICE)).result()
+        assert pool.submit(carol_job).result() == ["carol", "carol"]
+    if close == "collected":
+        assert "reverse order" in str(unraisable[0].exc_value)
+
+
+def test_an_unbound_with_left_misordered_follows_rule_4_and_bind_contains_it(
+    kept: list[Generator[None]],
+) -> None:
+    """DESIGN 1.3 rule 4 and section 9 item 15: a job's own `with` exited out of order raises
+    and resets nothing, so its worker keeps the scope left open (see the test above for why a
+    manager cannot reset). Submitted through `audit.bind`, the call boundary restores it."""
+
+    def job() -> None:
+        with audit.scope(BOB):
+            _keep_paginator(kept)()
+
+    leftover = []
+    for submit in (job, audit.bind(job)):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with pytest.raises(RuntimeError, match="reverse order"):
+                pool.submit(submit).result()
+            leftover.append(pool.submit(actor_id).result())
+    assert leftover == ["alice", None]
 
 
 # F-021 (audit proof): rule 1 for a callable object whose `__call__` is `async def`.
@@ -432,25 +466,3 @@ def test_f021_async_callable_object_raises_the_documented_type_error(how: str) -
         _ = wrapped()  # raises: the wrapper closed the coroutine
     assert target.ran is False
     assert audit.current() is None
-
-
-def test_a_late_misordered_exit_leaves_another_jobs_live_scope_alone() -> None:
-    """F-017 review: a generator kept by a failed job bound under bob holds alice's scope, whose
-    token remembers bob. Closing it later, inside carol's job, raises and must leave carol's
-    scope current: resetting that token would bring back bob, an actor that already exited."""
-
-    def carol_job() -> list[str | None]:
-        seen = [actor_id()]
-        with pytest.raises(RuntimeError, match="reverse order"):
-            _KEPT.pop().close()
-        return [*seen, actor_id()]
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with audit.scope(BOB):
-            buggy = audit.bind(_paginator_kept_across_a_yield)
-        with pytest.raises(RuntimeError, match="reverse order"):
-            pool.submit(buggy).result()
-        with audit.scope(CAROL):
-            for_carol = audit.bind(carol_job)
-        assert pool.submit(for_carol).result() == ["carol", "carol"]
-        assert pool.submit(actor_id).result() is None

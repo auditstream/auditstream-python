@@ -602,3 +602,41 @@ def test_a_late_misordered_exit_leaves_another_jobs_live_scope_alone(database: D
         executor.submit(for_carol).result()
     with db.connect() as conn:
         assert db.misattributed(conn, run, 2, full_actor) == []
+
+
+def test_a_generator_leaked_unbound_closed_inside_another_jobs_with_leaves_it_alone(
+    database: Database,
+) -> None:
+    """F-017 review round 3: unbound jobs leak generators holding bob's, then alice's scope (the
+    documented misuse). Closing alice's inside a later job's own `with audit.scope(carol)` must
+    not bring bob back: rule 4 raises and resets nothing, and carol's writes are carol's."""
+    run = str(uuid.uuid4())
+    kept: list[Iterator[None]] = []
+
+    def leak(actor: str) -> None:
+        def paginator() -> Iterator[None]:
+            with audit.scope(full_actor(actor)):
+                yield
+
+        page = paginator()
+        next(page)
+        kept.append(page)
+
+    def carol_job() -> None:
+        with (
+            audit.scope(full_actor("carol")),
+            AuditConnection.connect(database.dsn, autocommit=True) as conn,
+        ):
+            conn.execute(INSERT, (run, "carol"))
+            with pytest.raises(RuntimeError, match="reverse order"):
+                kept.pop().close()  # as a finalizer would, when carol drops the cached page
+            conn.execute(INSERT, (run, "carol"))
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        executor.submit(leak, "bob").result()
+        executor.submit(leak, "alice").result()
+        executor.submit(carol_job).result()
+        with pytest.raises(RuntimeError, match="reverse order"):
+            executor.submit(kept.pop().close).result()
+    with db.connect() as conn:
+        assert db.misattributed(conn, run, 2, full_actor) == []
