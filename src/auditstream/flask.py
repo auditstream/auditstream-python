@@ -23,7 +23,9 @@ whose user the resolver reads.
 
 What runs before the scope opens writes with no actor: `request_started` receivers, URL value
 preprocessors and `before_request` functions registered before the extension, and, when the
-actor comes from a blueprint hook, every blueprint `before_request` function.
+actor comes from a blueprint hook, every blueprint `before_request` function. Outside a
+dispatched request (CLI commands, `app.app_context()`, a `test_request_context()` pushed by
+hand) no scope opens: wrap such work in `audit.scope(Actor.system(...))`.
 
 `copy_current_request_context` does not carry the scope: a copied function sees the request but
 runs under the scope current where it is called, none in a new thread or greenlet. Bind it first:

@@ -94,8 +94,10 @@ with or without `stream_with_context`. Error handlers, `teardown_request` and
 `teardown_appcontext` functions run under it too.
 
 A request context pushed by hand (`app.test_request_context()`, or one pushed inside a request)
-gets its own scope, reset when the context is popped, after its `teardown_request` functions and
-the `teardown_appcontext` functions of the app context it pushed, so they run under it as on a
+runs no `before_request` function, so it opens no scope by itself (see
+[Outside requests](#outside-requests)). Once `app.preprocess_request()` runs in it, it gets its
+own scope, reset when the context is popped, after its `teardown_request` functions and the
+`teardown_appcontext` functions of the app context it pushed, so they run under it as on a
 served request. If an application teardown function raises, Flask stops the teardown and that
 reset does not run.
 
@@ -145,6 +147,31 @@ Under gevent:
 - psycopg2 needs `psycogreen`: call `psycogreen.gevent.patch_psycopg()` in each worker, for
   example in `create_app()` or a `post_fork` hook.
 
+## Outside requests
+
+The scope opens only for a request that Flask dispatches. CLI commands (`@app.cli.command`,
+`flask db upgrade`), scripts and background jobs that push `app.app_context()`, and an
+`app.test_request_context()` pushed by hand run no `before_request` function: their writes carry
+no actor. Open the scope yourself, with an actor of type `system` or `service`:
+
+```python
+from auditstream import Actor, audit
+
+
+@app.cli.command("close-stale-invoices")
+def close_stale_invoices():
+    with audit.scope(Actor.system("close-stale-invoices")):
+        close_invoices_older_than(days=90)
+
+
+with audit.scope(Actor.service("billing-worker")), app.app_context():
+    run_billing()
+```
+
+In a test, `app.test_client()` dispatches requests, so they get their scope. Under
+`app.test_request_context()`, call `app.preprocess_request()` to resolve the actor as a served
+request does, or open `audit.scope(...)` around the code under test.
+
 ## Flask-SQLAlchemy and Flask-Migrate
 
 `sqlalchemy=db` instruments every engine of `db` for the app, binds included. Initialize
@@ -155,4 +182,5 @@ tagged" in [docs/sqlalchemy.md](sqlalchemy.md) for `SET_CONFIG_SQL`.
 
 `auditstream init --migrations alembic --table public.invoice --out migrations/versions` writes
 an Alembic revision next to Flask-Migrate's own, on its current head. `flask db upgrade` applies
-it; it runs outside any request, so its statements carry no actor.
+it; it runs outside any request, so its statements carry no actor (see
+[Outside requests](#outside-requests)).
