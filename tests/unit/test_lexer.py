@@ -265,6 +265,24 @@ def test_dollar_inside_an_identifier_is_not_a_dollar_quote() -> None:
     assert bodies(f"SELECT a$b$ {TAG}") == [TAG[2:-2]]
 
 
+@pytest.mark.parametrize("prefix", ["x", "z", "A", "Z", "_", "é", "\x80", "x0", "x9", "x$"])
+def test_dollar_after_any_identifier_character_opens_no_quote(prefix: str) -> None:
+    # scan.l: `identifier` is `{ident_start}{ident_cont}*`, and `ident_cont` holds A-Z, a-z,
+    # `_`, \x80-\xff, digits and `$`: `Z$a$` is one identifier, so `--` starts a comment.
+    assert scan_tail(f"SELECT {prefix}$a$ -- $a$").ends_in_line_comment
+    assert scan_tail(f"{prefix}$a$ -- $a$").ends_in_line_comment
+
+
+@pytest.mark.parametrize("before", [" ", "^", "(", "@", "[", "`"])
+def test_dollar_after_another_character_opens_a_quote(before: str) -> None:
+    assert not scan_tail(f"SELECT 2{before}$a$ -- $a$").ends_in_line_comment
+
+
+def test_dollar_right_after_a_one_letter_identifier_at_the_start() -> None:
+    # `e$a$` is one identifier, so `/*` opens a comment; a dollar quote would hide it.
+    assert len(scan_tail("e$a$/*").run) == 1
+
+
 def test_unterminated_dollar_quote_runs_to_the_end() -> None:
     assert scan_tail(f"SELECT $x$ open {TAG}") == ([], False, False)
 
