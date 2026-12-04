@@ -12,10 +12,14 @@ def health(): ...
 
 `init_app` wraps `app.wsgi_app`: each request runs in a fresh copy of the worker's
 `contextvars.Context`, where no scope is active, and so does each step of its response iterable,
-up to `close()`. A `before_request` function, appended after those already registered, resolves
-the actor and opens the scope there, so the scope lasts until the server closes the response,
-for streamed responses too, and never reaches another request. Initialize the extension after
-the authentication extensions whose user the resolver reads.
+up to `close()`. A `before_request` function, appended after those already registered at app
+level, resolves the actor and opens the scope there, so the scope lasts until the server closes
+the response, for streamed responses too, and never reaches another request. Flask runs
+blueprint `before_request` functions after every app-level one: when the first call found no
+actor, the resolver is called again just before the view (the extension wraps
+`app.dispatch_request`), so authentication in a blueprint hook gives the actor, and the
+`required` check is made there. Initialize the extension after the authentication extensions
+whose user the resolver reads.
 
 With Flask-SQLAlchemy, `Auditstream(app, actor=..., sqlalchemy=db)` after `db.init_app(app)`
 instruments every engine of `db` for the app (`auditstream.sqlalchemy.instrument_engine`). Async
@@ -26,6 +30,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import functools
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, TypeVar, cast, final
@@ -162,7 +167,8 @@ class Auditstream:
     - `context(request)` returns the request's `Context`, or `None` (the default: no request
       ID, IP or user agent is recorded unless the application provides it).
     - `required=True` denies a request without an actor on a view that is not exempt with
-      `ActorRequiredError` (401), before the view runs. Static files are exempt.
+      `ActorRequiredError` (401) just before the view runs, after the blueprint
+      `before_request` functions. Static files are exempt.
     - `sqlalchemy=db`, a Flask-SQLAlchemy extension already initialized on the app: every
       engine of `db` for the app is instrumented (`postgresql+psycopg` or `+psycopg2` only).
     """
@@ -218,6 +224,7 @@ class Auditstream:
         app.wsgi_app = _Middleware(app.wsgi_app)  # type: ignore[method-assign]
         request_started.connect(_claim_request, app)
         app.before_request(_open_scope)
+        app.dispatch_request = _dispatch_with_scope(app.dispatch_request)  # type: ignore[method-assign]
         # First in the lists: teardown functions run in reverse order, so the application's own,
         # registered before or after, still run under the scope.
         app.teardown_request_funcs.setdefault(None, []).insert(0, _close_manual_scope)
@@ -287,8 +294,28 @@ def _claim_request(_sender: Flask, **_extra: object) -> None:
 def _open_scope() -> None:
     settings: _Settings = current_app.extensions[_EXTENSION]
     actor = settings.actor(request)
-    if actor is None and settings.required and not _is_exempt(current_app, settings):
-        raise ActorRequiredError()
+    # Without an actor, `required` is checked just before the view (`_dispatch_with_scope`):
+    # blueprint `before_request` functions, which may authenticate, run after this one.
+    _set_scope(settings, actor)
+
+
+def _dispatch_with_scope(dispatch: Callable[[], Any]) -> Callable[[], Any]:
+    @functools.wraps(dispatch)
+    def dispatch_request() -> Any:
+        if _current.get() is None:
+            # No scope yet: the resolver may now see what blueprint hooks authenticated (F-062).
+            settings: _Settings = current_app.extensions[_EXTENSION]
+            actor = settings.actor(request)
+            if actor is None and settings.required and not _is_exempt(current_app, settings):
+                raise ActorRequiredError()
+            if actor is not None:
+                _set_scope(settings, actor)
+        return dispatch()
+
+    return dispatch_request
+
+
+def _set_scope(settings: _Settings, actor: Actor | Mapping[str, object] | None) -> None:
     if _middleware_request.get() is request_ctx.request:
         # The request the middleware started, in its own context: no scope to reset, and the
         # scope stays for the response iterable, up to close().
@@ -299,9 +326,10 @@ def _open_scope() -> None:
     # scope, or its lack of one, is reset by its teardown, as it would outlive it in the
     # caller's context. The token goes on the `RequestContext` object, not on the request, which
     # its copies (`copy_current_request_context`) share: only the context that set it resets it.
-    # The hook may run twice (preprocess_request called again): the first token is kept, so
-    # teardown restores what was there before the context. If an application teardown function
-    # raises before this one runs (it runs last), Flask stops its teardown and the scope stays.
+    # The scope may be set twice (preprocess_request called again, or a scope opened only before
+    # the view): the first token is kept, so teardown restores what was there before the context.
+    # If an application teardown function raises before this one runs (it runs last), Flask
+    # stops its teardown and the scope stays.
     scope = None if actor is None else _build(settings, actor)
     token = _current.set(scope)
     ctx = _request_context()
