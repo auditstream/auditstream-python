@@ -501,9 +501,14 @@ def test_f023_task_group_children_and_cancellation() -> None:
         await asyncio.sleep(0.01)
         return actor_id()
 
+    after_cancel: list[str | None] = []
+
     async def cancelled() -> None:
-        with audit.scope(ALICE):
-            await asyncio.sleep(10)
+        try:
+            with audit.scope(ALICE):
+                await asyncio.sleep(10)
+        finally:  # in the cancelled task itself: the scope has exited
+            after_cancel.append(actor_id())
 
     async def main() -> list[Any]:
         async with asyncio.TaskGroup() as group:
@@ -520,7 +525,7 @@ def test_f023_task_group_children_and_cancellation() -> None:
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(cancelled(), 0.01)
         seen.append(actor_id())
-        return seen
+        return seen + after_cancel
 
-    assert asyncio.run(main()) == ["alice", "bob", "alice", None, None]
+    assert asyncio.run(main()) == ["alice", "bob", "alice", None, None, None, None]
     assert audit.current() is None
