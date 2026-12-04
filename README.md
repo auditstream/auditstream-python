@@ -94,6 +94,19 @@ around the work only, never across a `yield`, or the consumer gets its actor. `a
 the parameter of `SET_CONFIG_SQL`, which works only inside an explicit transaction and wins over
 the comment. `SET LOCAL` with a literal is not offered: no actor JSON is ever quoted by hand.
 
+### What the tag reveals
+
+The actor and its context travel in the SQL text, base64url-encoded, not encrypted. Whoever can
+read statement text decodes them: `pg_stat_activity` (any role with `pg_read_all_stats`), the
+PostgreSQL server logs (`log_statement`, `log_min_duration_statement`, `auto_explain`, and the
+`STATEMENT:` line after an error), `pg_stat_statements`, which keeps the first text of a
+normalized statement and shows it for every later execution by any actor, and PgBouncer logs.
+`SET_CONFIG_SQL` puts the same JSON in the logged parameters. So, as `spec/actor.md` asks, an
+actor carries opaque identifiers only: `usr_42`, never an email address or a name, in `id`,
+`tenant` and `extra` alike. `ip` and `userAgent` (`Context.ip`, `Context.user_agent`) are
+opt-in: the SDK never fills them; set them only where that exposure is accepted. `repr()` of an
+`Actor`, `Context` or `Scope` shows which fields are set, not their values.
+
 ## psycopg 3
 
 ```python

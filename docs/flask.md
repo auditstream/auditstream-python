@@ -49,6 +49,16 @@ given to `init_app` replace the constructor's for that app.
 - Exceptions of the resolvers propagate unchanged. An invalid actor raises `InvalidActorError`,
   a 500: a programming error, not a client error.
 
+### What the tag reveals
+
+What the resolvers return is readable, base64url-decoded, by whoever reads statement text:
+`pg_stat_activity`, the PostgreSQL server logs, `pg_stat_statements` (the first sample of a
+statement, shown for every later actor) and PgBouncer logs. Return opaque identifiers only
+(`spec/actor.md`): the user's ID, never their email address or name, in `id`, `tenant` and
+`extra`. `ip` and `userAgent` are opt-in: the extension never records them, and
+`request.remote_addr` or the `User-Agent` header goes in `Context` only where that exposure is
+accepted. See [What the tag reveals](../README.md#what-the-tag-reveals).
+
 ## Requiring an actor
 
 With `required=True`, a request without an actor raises `ActorRequiredError` just before the
