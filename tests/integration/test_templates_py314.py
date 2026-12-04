@@ -20,6 +20,7 @@ from auditstream.psycopg import AsyncAuditConnection, AuditConnection
 from auditstream.transport import decode_sql, retag_sql
 from tests.support import db
 from tests.support.db import Database
+from tests.support.drivers import PREPARED_TAGS
 from tests.support.tags import BAIT, TAG_ALICE, auditstream_keys, recorded_ids
 
 ALICE = {"type": "user", "id": "alice"}
@@ -301,3 +302,24 @@ def test_async_stream_and_copy_take_templates(database: Database) -> None:
     assert_tagged(copied)
     assert actors == [ALICE]
     assert prepared == (0,)
+
+
+def test_template_executemany_in_a_scope_at_threshold_0_is_never_prepared(
+    database: Database,
+) -> None:
+    """F-033: a template `executemany` inside a scope (the guard taken by `_Pending.apply`),
+    directly and inside an explicit pipeline, at `prepare_threshold=0`. psycopg refuses
+    interpolations and parameters in `executemany`, so the template is static text."""
+    run = str(uuid.uuid4())
+    query = Template(f"INSERT INTO note (run, writer, body) VALUES ('{run}', 'alice', 'x')")
+    with AuditConnection.connect(database.dsn, prepare_threshold=0) as conn:
+        cur = conn.cursor()
+        for _ in range(3):
+            with audit.scope(ALICE):
+                cur.executemany(query, [None] * 2)
+            with conn.pipeline(), audit.scope(ALICE):
+                cur.executemany(query, [None] * 2)
+            assert conn.prepare_threshold == 0
+            assert db.rows(conn, PREPARED_TAGS) == [(0,)]
+        assert [a["id"] if a else None for a, _, _ in db.changes(conn)] == ["alice"] * 12
+        conn.rollback()
