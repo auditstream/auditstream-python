@@ -667,3 +667,23 @@ def test_readme_states_the_numbers_rule_for_unknown_keys() -> None:
 
 def flat(text: str) -> str:
     return " ".join(text.split())
+
+
+# Order of checks (F-055)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"type": "nope", "id": "u", "context": 5},
+        {"onBehalfOf": None, "context": None},
+        {"id": "u", "context": None},
+        {"type": "user", "id": "", "context": []},
+    ],
+    ids=["bad-type-int-context", "null-on-behalf-of-null-context", "no-type", "empty-id"],
+)
+def test_f055_doubly_invalid_payload_reports_the_actor_first(payload: dict[str, Any]) -> None:
+    # F-055: the TypeScript SDK's serializeCanonicalPayload validates the actor, then the context.
+    with pytest.raises(InvalidActorError) as raised:
+        Scope.from_payload(payload)
+    assert raised.value.code == "INVALID_ACTOR"

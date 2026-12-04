@@ -485,11 +485,14 @@ class Scope:
     def from_payload(cls, payload: Mapping[str, object]) -> Scope:
         """The scope of an actor JSON object that may hold its `context`, as in the spec."""
         payload = _mapping(payload, "actor", InvalidActorError)
-        context: Mapping[str, object] | None = None
-        if "context" in payload:
-            context = _mapping(payload["context"], "context", InvalidContextError)
+        # The actor first, then the context, as the TypeScript SDK does (F-055).
         actor = Actor.from_dict({key: value for key, value in payload.items() if key != "context"})
-        return cls.build(actor, Context.from_dict(context) if context is not None else None)
+        context = None
+        if "context" in payload:
+            context = Context.from_dict(
+                _mapping(payload["context"], "context", InvalidContextError)
+            )
+        return cls.build(actor, context)
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError(f"Scope is immutable: cannot set {name!r}")
