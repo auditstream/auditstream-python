@@ -125,7 +125,10 @@ TERMINATE = (
 def test_f023_pools_carry_no_actor_between_checkouts(
     database: Database, driver: str, pool: str
 ) -> None:
+    """Through PgBouncer the client's link to it survives the terminated backend, so pre-ping has
+    nothing to replace there and the leg checks attribution only; direct, the pid changes."""
     run = str(uuid.uuid4())
+    pids: list[int] = []
     sa_engine = instrument_engine(engine(driver, database.dsn, **POOLS[pool]))
     try:
         for writer in ("alice", None, "bob", None, "alice"):
@@ -133,6 +136,7 @@ def test_f023_pools_carry_no_actor_between_checkouts(
                 with db.connect(database.direct_dsn, autocommit=True) as admin:
                     admin.execute(TERMINATE)
             with sa_engine.connect() as connection:
+                pids.append(connection.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
                 if writer is None:
                     connection.execute(INSERT, {"run": run, "writer": None})
                 else:
@@ -145,6 +149,8 @@ def test_f023_pools_carry_no_actor_between_checkouts(
         sa_engine.dispose()
     with db.connect(database.dsn) as conn:
         assert db.misattributed(conn, run, 5, ACTORS.__getitem__) == []
+    if pool == "queue-pre-ping" and database.pooler == "none":
+        assert pids[0] == pids[1] != pids[2] == pids[4]  # reused, replaced once, reused
 
 
 @pytest.mark.parametrize("reset", ["rollback", None])
