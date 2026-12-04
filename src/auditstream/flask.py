@@ -34,7 +34,8 @@ runs under the scope current where it is called, none in a new thread or greenle
 
 With Flask-SQLAlchemy, `Auditstream(app, actor=..., sqlalchemy=db)` after `db.init_app(app)`
 instruments every engine of `db` for the app (`auditstream.sqlalchemy.instrument_engine`). Async
-views run through asgiref, which copies the request's context, so they see its scope.
+views run through asgiref, which copies the request's context, so they see its scope; they are
+not supported under gunicorn's gevent worker, where asgiref hangs or fails.
 """
 
 from __future__ import annotations

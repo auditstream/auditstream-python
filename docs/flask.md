@@ -134,12 +134,17 @@ Work that outlives the request's code runs under the scope current where it runs
 
 Flask runs async views (`flask[async]`) through asgiref, which copies the request's context, so
 the view and the tasks it starts see the request's scope, with sync and async drivers alike.
+They run on the Werkzeug server and the gunicorn `sync` and `gthread` workers. Async views are
+not supported under the gevent worker: there asgiref hangs or fails ("You cannot use AsyncToSync
+in the same thread as an async event loop"), with or without Auditstream. Use sync views under
+gevent.
 
 ## Workers
 
 The Werkzeug server, gunicorn `sync`, `gthread` and `gevent` workers are supported: each request
 runs in its own context, threads are reused safely, and each greenlet has its own context.
-Under gevent:
+Async views are not supported under the gevent worker (see [Async views](#async-views)). Under
+gevent:
 
 - psycopg 3 detects gevent's patching when it is imported, so import it after the patching: do
   not use `gunicorn --preload` with an application that imports psycopg in the master, or set
