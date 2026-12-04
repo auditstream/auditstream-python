@@ -6,7 +6,7 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import Callable, Mapping
-from contextvars import ContextVar, Token
+from contextvars import ContextVar
 from typing import Any, Final, ParamSpec, TypeVar, cast, final
 
 from auditstream._model import Actor, Context, Scope
@@ -18,24 +18,43 @@ P = ParamSpec("P")
 R = TypeVar("R")
 
 _current: ContextVar[Scope | None] = ContextVar("auditstream_scope", default=None)
+_open: ContextVar[tuple[_Activation, ...]] = ContextVar("auditstream_open_scopes", default=())
+"""The open activations of this context, innermost last (rule 4)."""
 
 SET_CONFIG_SQL: Final = "SELECT pg_catalog.set_config('auditstream.actor', %s, true)"
 """Sets the actor for the current transaction only; pass `audit.set_config_value()` as its
 parameter, inside an explicit transaction. It takes precedence over the comment."""
 
 
-def _exit(scope: Scope | None, token: Token[Scope | None], *, unwind: bool = False) -> None:
-    """Rule 4 (DESIGN 1.3): a manager that is not the innermost scope raises and does not reset,
-    as resetting would bring back the scope before it, which may have exited since, over a live
-    one. With `unwind`, for the call boundary of `_wrap` only (308-15, F-017), it first resets
-    its own token, set by the same call: that restores the caller's scope, so a misuse inside
-    the call never outlives it in a reused thread."""
-    if _current.get() is scope:
-        _current.reset(token)
-        return
-    if unwind:
-        _current.reset(token)
-    raise RuntimeError("scopes must exit in reverse order")
+@final
+class _Activation:
+    """One activation of a scope (a manager's entry, or one call of `_wrap`), with its tokens."""
+
+    __slots__ = ("_open_token", "_scope", "_token")
+
+    def __init__(self, scope: Scope | None) -> None:
+        self._scope = scope
+        self._open_token = _open.set((*_open.get(), self))
+        self._token = _current.set(scope)
+
+    def exit(self) -> None:
+        """Rule 4 (DESIGN 1.3), hardened by 308-15 (F-017). Exiting while a scope opened after
+        this one is current still raises "scopes must exit in reverse order", but first resets
+        to the value before this activation, so the misuse never leaves its scope in a reused
+        thread. That reset happens only while this activation is open: one exited, or unwound
+        past by an outer exit, was popped from `_open`, and its old value may be an actor that
+        exited too, so the live scope is left alone (fail closed: never restore an exited one).
+        """
+        current = _current.get()
+        if current is not self._scope:
+            stack = _open.get()
+            # Also left alone: a scope set outside any activation (Flask's), current above them.
+            if self not in stack or stack[-1]._scope is not current:
+                raise RuntimeError("scopes must exit in reverse order")
+        _current.reset(self._token)
+        _open.reset(self._open_token)
+        if current is not self._scope:
+            raise RuntimeError("scopes must exit in reverse order")
 
 
 def _deferred(value: object) -> bool:
@@ -56,21 +75,21 @@ def _wrap(scope: Scope | None, fn: Callable[P, R]) -> Callable[P, R]:
 
         @functools.wraps(fn)
         async def run_async(*args: P.args, **kwargs: P.kwargs) -> Any:
-            token = _current.set(scope)
+            activation = _Activation(scope)
             try:
                 return await run(*args, **kwargs)
             finally:
-                _exit(scope, token, unwind=True)
+                activation.exit()
 
         return cast(Callable[P, R], run_async)
 
     @functools.wraps(fn)
     def run_sync(*args: P.args, **kwargs: P.kwargs) -> R:
-        token = _current.set(scope)
+        activation = _Activation(scope)
         try:
             result = fn(*args, **kwargs)
         finally:
-            _exit(scope, token, unwind=True)
+            activation.exit()
         if _deferred(result):
             if inspect.iscoroutine(result) or inspect.isgenerator(result):
                 result.close()
@@ -109,30 +128,31 @@ class ScopeManager:
     while one of its decorated calls runs (rule 4 compares by identity); the decorator form is
     safe across threads, as each call activates anew.
 
-    Exiting while another scope opened after this one is still active raises
-    `RuntimeError("scopes must exit in reverse order")` and resets nothing (rule 4). A call
-    decorated or bound with `audit.bind` that ends with such a scope still open raises the same
-    error after restoring its caller's scope, so the misuse never outlives the call.
+    Exiting while a scope opened after this one is still active raises
+    `RuntimeError("scopes must exit in reverse order")` after resetting to the scope current
+    before this one, which drops the scopes left open above it, so the misuse leaves none behind
+    in a reused thread. A late exit of a scope already dropped that way (a kept generator closed
+    later) raises and changes nothing: the scope before it may have exited too. The same holds
+    for each call of a decorated or bound function.
     """
 
-    __slots__ = ("_scope", "_token")
+    __slots__ = ("_activation", "_scope")
 
     def __init__(self, scope: Scope) -> None:
         self._scope = scope
-        self._token: Token[Scope | None] | None = None
+        self._activation: _Activation | None = None
 
     def __enter__(self) -> Scope:
-        if self._token is not None:
+        if self._activation is not None:
             raise RuntimeError("this scope is already active; create a new one to nest it")
-        self._token = _current.set(self._scope)
+        self._activation = _Activation(self._scope)
         return self._scope
 
     def __exit__(self, *exc_info: object) -> None:
-        token = self._token
-        if token is None:
+        activation, self._activation = self._activation, None  # spent, even when exit raises
+        if activation is None:
             raise RuntimeError("this scope is not active")
-        _exit(self._scope, token)
-        self._token = None
+        activation.exit()
 
     async def __aenter__(self) -> Scope:
         return self.__enter__()
