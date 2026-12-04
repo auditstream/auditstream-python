@@ -231,7 +231,9 @@ def _template_call(cur: AnyCursor, scope: Scope | None) -> Iterator[None]:
             _release(cur.connection)
 
 
-def _convert_hook(cur: AnyCursor, pgq: PostgresQuery) -> PostgresQuery:
+def _convert_hook(cur: AnyCursor, convert: Any, args: Any, kwargs: Any) -> PostgresQuery:
+    """psycopg's conversion step, called with what psycopg passed, whatever its signature."""
+    pgq = cast("PostgresQuery", convert(*args, **kwargs))
     pending = _pending.get()
     if pending is not None and pending.cursor is cur:
         pending.apply(pgq)
@@ -324,8 +326,11 @@ class AuditCursorMixin(Cursor[Row]):
         statement, _ = _sql_text(self, statement, scope)
         return super().copy(statement, params, writer=writer)
 
-    def _convert_query(self, query: Query, params: Params | None = None) -> PostgresQuery:
-        return _convert_hook(self, super()._convert_query(query, params))
+    if _TEMPLATE_HOOK:
+        # Only for templates; forwarded as psycopg calls it, so that a change to this private
+        # signature can break templates only.
+        def _convert_query(self, *args: Any, **kwargs: Any) -> PostgresQuery:
+            return _convert_hook(self, super()._convert_query, args, kwargs)
 
 
 class AsyncAuditCursorMixin(AsyncCursor[Row]):
@@ -403,8 +408,11 @@ class AsyncAuditCursorMixin(AsyncCursor[Row]):
         statement, _ = _sql_text(self, statement, scope)
         return super().copy(statement, params, writer=writer)
 
-    def _convert_query(self, query: Query, params: Params | None = None) -> PostgresQuery:
-        return _convert_hook(self, super()._convert_query(query, params))
+    if _TEMPLATE_HOOK:
+        # Only for templates; forwarded as psycopg calls it, so that a change to this private
+        # signature can break templates only.
+        def _convert_query(self, *args: Any, **kwargs: Any) -> PostgresQuery:
+            return _convert_hook(self, super()._convert_query, args, kwargs)
 
 
 _END: Any = object()
