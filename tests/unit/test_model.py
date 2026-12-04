@@ -519,3 +519,49 @@ def test_deep_object_nesting_is_an_auditstream_error() -> None:
     # an AuditstreamError (a Flask resolver would answer 500 instead of rejecting the actor).
     with pytest.raises(PayloadTooLargeError):
         Actor.user("u", extra={"n": nested("object", 5000)})
+
+
+# Error classes and scope equality (F-076)
+
+ERROR_CLASS_CASES: list[Any] = [
+    pytest.param(lambda: Actor.from_dict([1]), InvalidActorError, id="actor-not-an-object"),
+    pytest.param(lambda: Principal.from_dict("x"), InvalidActorError, id="principal-not-object"),
+    pytest.param(lambda: Context.from_dict("x"), InvalidContextError, id="context-not-an-object"),
+    pytest.param(lambda: Actor("user", "u", tenant=""), InvalidActorError, id="actor-tenant"),
+    pytest.param(
+        lambda: Principal("user", "u", tenant=""), InvalidActorError, id="principal-tenant"
+    ),
+    pytest.param(
+        lambda: Scope.from_payload({"type": "user", "id": "u", "context": 1}),
+        InvalidContextError,
+        id="payload-context-not-an-object",
+    ),
+]
+
+
+@pytest.mark.parametrize(("make", "error"), ERROR_CLASS_CASES)
+def test_model_errors_have_their_documented_class(make: Any, error: type[Exception]) -> None:
+    # F-076: DESIGN 1.7. The Flask extension answers InvalidActorError with a 401; another class,
+    # such as a TypeError, would be a 500 and slip past code that catches the documented one.
+    with pytest.raises(error) as raised:
+        make()
+    assert type(raised.value) is error
+    assert isinstance(raised.value, ValueError)
+
+
+def test_scopes_of_different_actors_or_contexts_differ() -> None:
+    # F-076: scopes compare by their canonical JSON, never all equal.
+    alice = Scope.build(Actor.user("a"))
+    others = [
+        Scope.build(Actor.user("b")),
+        Scope.build(Actor.service("a")),
+        Scope.build(Actor.user("a", tenant="t")),
+        Scope.build(Actor.user("a"), Context(request_id="r")),
+    ]
+    for other in others:
+        assert alice != other
+        assert not alice == other  # noqa: SIM201
+    assert len({alice, *others}) == 1 + len(others)
+    assert alice == Scope.build(Actor.user("a"))
+    assert hash(alice) == hash(Scope.build({"type": "user", "id": "a"}))
+    assert alice != alice.json
