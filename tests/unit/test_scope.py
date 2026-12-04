@@ -8,7 +8,7 @@ import inspect
 import os
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -184,15 +184,22 @@ def test_entering_an_active_manager_raises() -> None:
         assert actor_id() == "alice"
 
 
-def test_exit_out_of_order_raises_and_does_not_reset() -> None:
-    outer, inner = audit.scope(ALICE), audit.scope(BOB)
-    outer.__enter__()
-    inner.__enter__()
+def test_exit_out_of_order_raises_and_resets_to_before_the_scope() -> None:
+    """Rule 4, hardened by 308-15 (F-017): the error is raised after the reset, never instead."""
+    with audit.scope(ALICE):
+        outer, inner = audit.scope(BOB), audit.scope({"type": "user", "id": "carol"})
+        outer.__enter__()
+        inner.__enter__()
+        with pytest.raises(RuntimeError, match="reverse order"):
+            outer.__exit__(None, None, None)
+        assert actor_id() == "alice"
+        with pytest.raises(RuntimeError, match="not active"):  # its token is spent
+            outer.__exit__(None, None, None)
+        assert actor_id() == "alice"
+    assert audit.current() is None
+    # The inner scope's late exit raises too, and brings back no actor that already exited.
     with pytest.raises(RuntimeError, match="reverse order"):
-        outer.__exit__(None, None, None)
-    assert actor_id() == "bob"
-    inner.__exit__(None, None, None)
-    outer.__exit__(None, None, None)
+        inner.__exit__(None, None, None)
     assert audit.current() is None
 
 
@@ -286,3 +293,47 @@ def test_set_config_value() -> None:
     with pytest.raises(NoActiveScopeError):
         audit.set_config_value()
     assert SET_CONFIG_SQL == "SELECT pg_catalog.set_config('auditstream.actor', %s, true)"
+
+
+# F-017 (audit proof): a failed reverse-order exit must not leave its scope in a reused thread.
+
+
+def _misordered_exits() -> None:
+    outer, inner = audit.scope(ALICE), audit.scope(BOB)
+    outer.__enter__()
+    inner.__enter__()
+    outer.__exit__(None, None, None)  # the programming error: rule 4 raises
+
+
+_KEPT: list[Generator[None]] = []
+
+
+def _paginator_kept_across_a_yield() -> None:
+    def paginator() -> Generator[None]:
+        with audit.scope(ALICE):  # the documented misuse: held across a `yield`
+            yield
+
+    page = paginator()
+    next(page)
+    _KEPT.append(page)  # kept alive for the next call
+
+
+def _close_kept() -> str | None:
+    """Closes the kept generators where they run; their exit is out of order too."""
+    while _KEPT:
+        with pytest.raises(RuntimeError, match="reverse order"):
+            _KEPT.pop().close()
+    return actor_id()
+
+
+@pytest.mark.parametrize("buggy", [_misordered_exits, _paginator_kept_across_a_yield])
+def test_failed_reverse_order_exit_leaves_no_scope_in_a_reused_thread(buggy: Any) -> None:
+    """F-017: the bound job's error is reported, then a later unbound job of the same worker
+    thread, for anyone, runs with no actor; closing the kept generator later sets none either."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with pytest.raises(RuntimeError, match="reverse order"):
+            pool.submit(audit.bind(buggy)).result()
+        later = pool.submit(actor_id).result()
+        after_close = pool.submit(_close_kept).result()
+    assert (later, after_close) == (None, None)
+

@@ -25,9 +25,20 @@ parameter, inside an explicit transaction. It takes precedence over the comment.
 
 
 def _exit(scope: Scope | None, token: Token[Scope | None]) -> None:
-    if _current.get() is not scope:
-        raise RuntimeError("scopes must exit in reverse order")
-    _current.reset(token)
+    current = _current.get()
+    if current is scope:
+        _current.reset(token)
+        return
+    # Rule 4 (DESIGN 1.3), hardened by 308-15 (F-017): the misuse still raises, but first resets
+    # to the value before this scope, so the scopes left open above it do not outlive the error
+    # in a reused thread. With no scope current there is nothing to unwind, and a reset could
+    # only bring back an actor that already exited: fail closed, keep none.
+    try:
+        if current is not None:
+            _current.reset(token)
+    except (ValueError, RuntimeError) as error:  # a token of another context, or already used
+        raise RuntimeError("scopes must exit in reverse order") from error
+    raise RuntimeError("scopes must exit in reverse order")
 
 
 def _deferred(value: object) -> bool:
@@ -98,6 +109,11 @@ class ScopeManager:
     actor. An instance is not meant to be shared between threads or tasks, nor entered again
     while one of its decorated calls runs (rule 4 compares by identity); the decorator form is
     safe across threads, as each call activates anew.
+
+    Exiting while another scope opened after this one is still active raises
+    `RuntimeError("scopes must exit in reverse order")`, after resetting to the scope that was
+    current before this one, so the misuse leaves no scope behind (with no scope current, it
+    keeps none).
     """
 
     __slots__ = ("_scope", "_token")
@@ -116,8 +132,8 @@ class ScopeManager:
         token = self._token
         if token is None:
             raise RuntimeError("this scope is not active")
+        self._token = None  # spent, even when the exit raises (rule 4)
         _exit(self._scope, token)
-        self._token = None
 
     async def __aenter__(self) -> Scope:
         return self.__enter__()
