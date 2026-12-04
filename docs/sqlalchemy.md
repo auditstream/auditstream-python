@@ -96,7 +96,9 @@ A statement that carries a tag is never prepared on the server. With psycopg 3 i
 `prepare=False` whatever `prepare_threshold` is. Its text still fills psycopg's prepare
 counters, which keep `prepared_max` texts (100 by default), and each actor gives another text: with
 many actors the counts of untagged statements are pushed out, and those are prepared later or
-never. If that matters, raise `dbapi_connection.prepared_max` in a `connect` event listener.
+never. If that matters, raise `dbapi_connection.prepared_max` in a `connect` event listener; it
+also bounds how many untagged statements stay prepared on the server (more server memory; behind
+PgBouncer, see `max_prepared_statements`).
 psycopg2 never prepares statements on the server.
 
 The comment transport keeps no session state, so it works through PgBouncer in transaction mode.

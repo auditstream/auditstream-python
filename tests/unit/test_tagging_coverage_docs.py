@@ -56,7 +56,10 @@ def test_f030_tagged_text_must_be_sent_unprepared() -> None:
     for name, doc in docs.items():
         assert "unprepared" in doc, name
     for name in ("README", "tag_sql", "retag_sql"):
-        assert "`prepare=False`" in docs[name], name
+        assert "`AuditConnection` or an instrumented connection" in docs[name], name
+        assert "`prepare_threshold=None`" in docs[name], name
+        assert "`prepare=False` covers `execute` only" in docs[name], name
+        assert "`executemany` prepares past `prepare_threshold`" in docs[name], name
         assert "asyncpg's statement cache" in docs[name], name
         assert "named prepared statement" in docs[name], name
 
@@ -72,3 +75,5 @@ def test_f029_never_prepared_mentions_the_prepare_counters() -> None:
         assert "`prepared_max`" in doc, name
         assert "prepared later or never" in doc, name
     assert "untagged statements are prepared as usual" not in flat(SQLALCHEMY)
+    for name in ("README", "docs/sqlalchemy.md"):
+        assert "`max_prepared_statements`" in docs[name], name

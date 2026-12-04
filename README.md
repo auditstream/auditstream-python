@@ -65,9 +65,12 @@ or instrument are not supported yet: inside a scope their statements go out unta
 raises, and their changes record a NULL actor.
 
 `auditstream.transport.tag_sql(sql)` and `retag_sql(sql, scope)` return a statement text with the
-tag, for text you send yourself. Send it unprepared (with psycopg 3, `prepare=False`): a driver
-that prepares it, such as asyncpg's statement cache or psycopg 3 past `prepare_threshold`, keeps
-the actor in a named prepared statement on the server, which the specification forbids.
+tag, for text you send yourself. Send it unprepared: through an `AuditConnection` or an
+instrumented connection, which never prepares text that carries a tag, or on a psycopg 3
+connection with `prepare_threshold=None`. `prepare=False` covers `execute` only: psycopg 3's
+`executemany` prepares past `prepare_threshold`. A driver that prepares it, such as asyncpg's
+statement cache, keeps the actor in a named prepared statement on the server, which the
+specification forbids.
 
 ## Scopes
 
@@ -106,7 +109,8 @@ called. A statement that carries a tag is never prepared on the server, whatever
 `prepare_threshold` is, but its text still fills psycopg's prepare counters, which keep
 `prepared_max` texts (100 by default). Each actor gives another text, so with many actors the
 counts of untagged statements are pushed out, and those are prepared later or never: raise
-`prepared_max` if that matters. On Python 3.14 with psycopg 3.3, template strings work as queries:
+`prepared_max` if that matters, knowing that it also bounds how many untagged statements stay
+prepared on the server (more server memory; behind PgBouncer, see `max_prepared_statements`). On Python 3.14 with psycopg 3.3, template strings work as queries:
 psycopg converts them as usual and the resulting text is tagged. With another psycopg version,
 a template inside a scope raises `UnsupportedQueryError` before it is sent. Not tagged: server-side cursors
 (`conn.cursor(name=...)`) and psycopg's own `BEGIN`/`COMMIT`/`SAVEPOINT`; see

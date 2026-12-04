@@ -280,9 +280,12 @@ def tag_sql(
     look-alike comment does not count. Inside an active scope, drivers use `retag_sql`, which
     replaces a tag for another actor; `tag_sql` is for text built outside any driver.
 
-    The result must be sent unprepared (with psycopg 3, `prepare=False`): a driver that prepares
-    it, such as asyncpg's statement cache or psycopg 3 past `prepare_threshold`, keeps the actor
-    in a named prepared statement ("Named prepared statements prohibition").
+    The result must be sent unprepared: through an `AuditConnection` or an instrumented
+    connection, which never prepares text that carries a tag, or on a psycopg 3 connection with
+    `prepare_threshold=None`. `prepare=False` covers `execute` only: psycopg 3's `executemany`
+    prepares past `prepare_threshold`. A driver that prepares it, such as asyncpg's statement
+    cache, keeps the actor in a named prepared statement ("Named prepared statements
+    prohibition").
     """
     if scope is None:
         scope = _current.get()
@@ -401,9 +404,12 @@ def retag_sql(sql: str, scope: Scope, *, standard_conforming_strings: bool = Tru
     `standard_conforming_strings` is the server setting: when it is off, a backslash escapes
     in every `'…'` string.
 
-    The result must be sent unprepared (with psycopg 3, `prepare=False`): a driver that prepares
-    it, such as asyncpg's statement cache or psycopg 3 past `prepare_threshold`, keeps the actor
-    in a named prepared statement ("Named prepared statements prohibition").
+    The result must be sent unprepared: through an `AuditConnection` or an instrumented
+    connection, which never prepares text that carries a tag, or on a psycopg 3 connection with
+    `prepare_threshold=None`. `prepare=False` covers `execute` only: psycopg 3's `executemany`
+    prepares past `prepare_threshold`. A driver that prepares it, such as asyncpg's statement
+    cache, keeps the actor in a named prepared statement ("Named prepared statements
+    prohibition").
     """
     if not (has_marker(sql) or may_end_with_run(sql)):
         # No comment follows the last token and the text does not end inside a `--` comment.

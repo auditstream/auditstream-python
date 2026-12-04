@@ -34,8 +34,9 @@ def test_tagged_texts_fill_the_prepare_counters(
 ) -> None:
     conn = AuditConnection.connect(database.dsn)
     try:
-        assert conn.prepare_threshold == 5
-        assert conn.prepared_max == 100
+        # psycopg's defaults, set so that a change of them in psycopg does not move the test.
+        conn.prepare_threshold = 5
+        conn.prepared_max = 100
         for _ in range(5):
             conn.execute(UNTAGGED)
         if distinct_actors:
