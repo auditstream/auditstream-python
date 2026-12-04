@@ -24,11 +24,12 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-# 3.2 adds RawCursor, which the conformance runner uses. psycopg and flask stop before the next
-# major: the no-prepare guard, the template hook and the Flask extension rely on psycopg 3 and
+# The floors are what the minimum-versions CI job installs (scripts/ci/minimum-versions.txt,
+# tests/unit/test_minimum_versions.py): psycopg 3.3 has the template conversion step and
+# Cursor.results(), which 3.2 lacks (F-031). psycopg and flask stop before the next major: the no-prepare guard, the template hook and the Flask extension rely on psycopg 3 and
 # Flask 3 behavior (tests/unit/test_dependency_bounds.py). sqlalchemy has no upper bound: 2.0
 # and 2.1 are both supported and tested.
-psycopg = ["psycopg>=3.2,<4"]
+psycopg = ["psycopg>=3.3,<4"]
 sqlalchemy = ["sqlalchemy>=2.0.30"]
 flask = ["flask>=3.0,<4"]
 
@@ -48,7 +49,7 @@ dev = [
   "hypothesis>=6.100",
   "mypy>=1.13",
   "psycogreen>=1.0.2",
-  "psycopg[binary,pool]>=3.2",
+  "psycopg[binary,pool]>=3.3",
   "psycopg2-binary>=2.9.10",
   "pytest>=8.3",
   "ruff>=0.8",
