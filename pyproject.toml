@@ -63,7 +63,11 @@ build-backend = "hatchling.build"
 packages = ["src/auditstream"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/auditstream", "tests", "README.md", "LICENSE"]
+# The library only (F-059, DESIGN.md 308-20 "or leaves out the tests"): the tests need the
+# repository (the pinned spec, the engine CLI, PostgreSQL, the CI scripts and workflows), so a
+# distributor runs them from a checkout of the tag, not from the sdist. Anchored, so that
+# examples/*/README.md does not ship.
+include = ["/src/auditstream", "/README.md", "/LICENSE"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"
