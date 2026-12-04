@@ -672,6 +672,41 @@ def flat(text: str) -> str:
 # Order of checks (F-055)
 
 
+TS_ORDER_CASES: list[Any] = [
+    # (payload, code the TypeScript SDK raises): serializeCanonicalPayload checks the shapes of
+    # type, id, tenant, onBehalfOf and the context first, then the contents (known actor part,
+    # context, actor's unknown keys), then the size. Review of 308-23.
+    ({"type": "user", "id": "u", "x": "\x00", "context": 5}, "INVALID_CONTEXT"),
+    ({"type": "user", "id": "u", "x": {"y": "\x00"}, "context": "s"}, "INVALID_CONTEXT"),
+    ({"type": "user", "id": "x" * 600, "context": 5}, "INVALID_CONTEXT"),
+    ({"type": "user", "id": "u", "x": "y" * 600, "context": 5}, "INVALID_CONTEXT"),
+    ({"type": "nope", "id": "u", **{f"k{i}": 0 for i in range(200)}}, "INVALID_ACTOR"),
+    ({"type": "user", "id": "\x00", "context": 5}, "INVALID_CONTEXT"),
+    ({"type": "user", "id": "u", "tenant": "", "context": 5}, "INVALID_ACTOR"),
+    ({"type": "user", "id": "u", "onBehalfOf": {"id": "p"}, "context": 5}, "INVALID_ACTOR"),
+    ({"type": "user", "id": "u", "context": {"requestId": 1}, "x": "\x00"}, "INVALID_CONTEXT"),
+    ({"type": "user", "id": "\x00", "context": {"requestId": "\x00"}}, "INVALID_ACTOR"),
+    (
+        {
+            "type": "user",
+            "id": "u",
+            "onBehalfOf": {"type": "user", "id": "\x00"},
+            "context": {"requestId": "\x00"},
+        },
+        "INVALID_ACTOR",
+    ),
+    ({"type": "user", "id": "u", "context": {"requestId": "\x00"}, "x": "\x00"}, "INVALID_CONTEXT"),
+    ({"type": "user", "id": "x" * 600, "context": {"requestId": "r"}}, "PAYLOAD_TOO_LARGE"),
+]
+
+
+@pytest.mark.parametrize(("payload", "code"), TS_ORDER_CASES)
+def test_f055_checks_follow_the_typescript_order(payload: dict[str, Any], code: str) -> None:
+    with pytest.raises(AuditstreamError) as raised:
+        Scope.from_payload(payload)
+    assert raised.value.code == code
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -734,11 +769,15 @@ F005_PEAK_LIMIT = 1_000_000  # bytes; the payload itself is at most 512
             lambda: {"type": "user", "id": "a", "x": dict.fromkeys(map(str, range(10**6)))},
             id="dict-1M",
         ),
-        pytest.param(lambda: dict.fromkeys(map(str, range(10**6)), 0), id="keys-1M"),
+        pytest.param(
+            lambda: {"type": "user", "id": "a"} | dict.fromkeys(map(str, range(10**6)), 0),
+            id="keys-1M",
+        ),
         pytest.param(lambda: {"type": "user", "id": "a", "x" * 50_000_000: 0}, id="key-50M-chars"),
     ],
 )
-def test_f005_oversized_actor_rejected_with_bounded_memory(actor: Any) -> None:
+@pytest.mark.parametrize("build", [Scope.build, Scope.from_payload], ids=["build", "from-payload"])
+def test_f005_oversized_actor_rejected_with_bounded_memory(actor: Any, build: Any) -> None:
     # F-005: the limit is enforced while the value is validated, before any copy, JSON text or
     # UTF-8 encoding that grows with the input.
     import tracemalloc  # noqa: PLC0415
@@ -747,7 +786,7 @@ def test_f005_oversized_actor_rejected_with_bounded_memory(actor: Any) -> None:
     tracemalloc.start()
     try:
         with pytest.raises(PayloadTooLargeError):
-            Scope.build(value)
+            build(value)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -768,3 +807,22 @@ def test_f005_budget_never_refuses_a_payload_that_fits(extra: dict[str, Any]) ->
     # The budget charges each value at most its own JSON bytes, so 512 bytes still fit.
     json_text = Scope.build(Actor.user("u", extra=extra)).json
     assert len(json_text.encode()) <= 512
+
+
+@pytest.mark.parametrize(
+    "unit", ["a", "é", "\n", "😀"], ids=["ascii", "two-bytes", "escaped", "four-bytes"]
+)
+@pytest.mark.parametrize("placement", ["actor", "on-behalf-of", "context"])
+def test_f005_budget_never_refuses_exactly_512_bytes(placement: str, unit: str) -> None:
+    # The budget counts code points; UTF-8 and JSON escapes only make the text longer.
+    def scope(pad: str) -> Scope:
+        extra = {"k": pad}
+        if placement == "actor":
+            return Scope.build(Actor.user("u", extra=extra))
+        if placement == "on-behalf-of":
+            return Scope.build(Actor.user("u", on_behalf_of=Principal("user", "p", extra=extra)))
+        return Scope.build(Actor.user("u"), Context(extra=extra))
+
+    room = 512 - len(scope("").json.encode())
+    count, rest = divmod(room, len(json.dumps(unit, ensure_ascii=False).encode()) - 2)
+    assert len(scope(unit * count + "a" * rest).json.encode()) == 512

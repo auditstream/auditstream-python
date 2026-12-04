@@ -94,23 +94,32 @@ def _redacted_repr(obj: object, names: tuple[str, ...]) -> str:
     return f"{type(obj).__name__}({', '.join(parts)})"
 
 
-def _check_text(value: str, where: str, error: _ErrorClass, budget: _Budget | None = None) -> None:
-    """Reject NUL and lone surrogates, which PostgreSQL cannot store (`spec/actor.md`), then
-    charge the budget. Neither check copies the value."""
+def _check_chars(value: str, where: str, error: _ErrorClass) -> None:
+    """Reject NUL and lone surrogates, which PostgreSQL cannot store (`spec/actor.md`), without
+    copying the value."""
     if "\x00" in value:
         _fail(error, f"{where} must not contain NUL (U+0000)")
     if _SURROGATE.search(value):
         # `from None`, as when `encode` found it: no chained error may carry the value.
         raise error(f"{where} must not contain a lone surrogate") from None
+
+
+def _check_text(value: str, where: str, error: _ErrorClass, budget: _Budget | None = None) -> None:
+    """`_check_chars`, then charge the budget."""
+    _check_chars(value, where, error)
     (budget or _Budget()).spend(len(value) + 2, where)
+
+
+def _require_text(value: object, where: str, error: _ErrorClass) -> str:
+    if not isinstance(value, str) or not value:
+        _fail(error, f"{where} must be a non-empty string")
+    return value
 
 
 def _non_empty_text(
     value: object, where: str, error: _ErrorClass, budget: _Budget | None = None
 ) -> str:
-    if not isinstance(value, str) or not value:
-        _fail(error, f"{where} must be a non-empty string")
-    _check_text(value, where, error, budget)
+    _check_text(_require_text(value, where, error), where, error, budget)
     return str.__str__(value)
 
 
@@ -221,6 +230,20 @@ def _mapping(value: object, where: str, error: _ErrorClass) -> Mapping[str, obje
     for key in value:
         _key(key, where, error)
     return cast("Mapping[str, object]", value)
+
+
+def _actor_core(data: object, where: str, nested: bool) -> Mapping[str, object]:
+    """The first checks of the TypeScript SDK's `readValidatedActorCore`: the shape, `type`, `id`
+    and `tenant` by key lookup, before any other key, content or size is read (F-055)."""
+    if not isinstance(data, Mapping):
+        _fail(InvalidActorError, f"{where} must be a JSON object")
+    _actor_type(data.get("type"), where)
+    _require_text(data.get("id"), f"{where}.id", InvalidActorError)
+    if nested and "onBehalfOf" in data:
+        _fail(InvalidActorError, f"{where} must not hold onBehalfOf (one level at most)")
+    if "tenant" in data:
+        _require_text(data["tenant"], f"{where}.tenant", InvalidActorError)
+    return cast("Mapping[str, object]", data)
 
 
 def _present_text(data: Mapping[str, object], key: str, where: str, error: _ErrorClass) -> object:
@@ -521,14 +544,32 @@ class Scope:
     @classmethod
     def from_payload(cls, payload: Mapping[str, object]) -> Scope:
         """The scope of an actor JSON object that may hold its `context`, as in the spec."""
-        payload = _mapping(payload, "actor", InvalidActorError)
-        # The actor first, then the context, as the TypeScript SDK does (F-055).
-        actor = Actor.from_dict({key: value for key, value in payload.items() if key != "context"})
+        # The order of the TypeScript SDK's serializeCanonicalPayload (transport.ts), so that a
+        # payload invalid in several ways raises the same code (F-055). First the shapes: the
+        # actor's type, id and tenant, onBehalfOf's, then the context and its known keys.
+        payload = _actor_core(payload, "actor", nested=False)
+        if "onBehalfOf" in payload:
+            _actor_core(payload["onBehalfOf"], "actor.onBehalfOf", nested=True)
         context = None
         if "context" in payload:
-            context = Context.from_dict(
-                _mapping(payload["context"], "context", InvalidContextError)
-            )
+            context = payload["context"]
+            if not isinstance(context, Mapping):
+                _fail(InvalidContextError, "context must be a JSON object")
+            for key in _CONTEXT_KEYS:
+                if key in context:
+                    _require_text(context[key], f"context.{key}", InvalidContextError)
+        # Then the contents: the actor's known part, the context, the actor's unknown keys. The
+        # size comes last in TypeScript; here a value that cannot fit stops the reading of its
+        # object at once, so that it costs no memory that grows with it (F-005).
+        _check_chars(cast("str", payload["id"]), "actor.id", InvalidActorError)
+        if "tenant" in payload:
+            _check_chars(cast("str", payload["tenant"]), "actor.tenant", InvalidActorError)
+        if "onBehalfOf" in payload:
+            Principal.from_dict(cast("Mapping[str, object]", payload["onBehalfOf"]))
+        if context is not None:
+            context = Context.from_dict(cast("Mapping[str, object]", context))
+        payload = _mapping(payload, "actor", InvalidActorError)  # before the copy
+        actor = Actor.from_dict({key: value for key, value in payload.items() if key != "context"})
         return cls.build(actor, context)
 
     def __setattr__(self, name: str, value: Any) -> None:
