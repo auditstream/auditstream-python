@@ -56,7 +56,7 @@ jobs:
       - run: uv run --no-sync python -m pytest tests/unit
 
   database:
-    name: database (PostgreSQL ${{ matrix.pg }}, ${{ matrix.pooler }}, Python ${{ matrix.python }}, SQLAlchemy ${{ matrix.sqlalchemy }})
+    name: database (PostgreSQL ${{ matrix.pg }}, ${{ matrix.pooler }}, Python ${{ matrix.python }}, SQLAlchemy ${{ matrix.sqlalchemy }}${{ matrix.inherit == '1' && ', thread_inherit_context' || '' }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -69,7 +69,16 @@ jobs:
         pooler: ["none", "pgbouncer"]
         # Both supported lines, each at its latest release (DESIGN 4).
         sqlalchemy: ["2.0", "2.1"]
+        # PYTHON_THREAD_INHERIT_CONTEXT, the default of free-threaded 3.14 builds: new threads
+        # start in a copy of their starter's context (docs/sqlalchemy.md "Threads and pools").
+        inherit: ["0"]
         include:
+          # The scope and concurrency suites with thread context inheritance on (item 308-9).
+          - python: "3.14"
+            pg: "19"
+            pooler: "none"
+            sqlalchemy: "2.1"
+            inherit: "1"
           - python: "3.11"
             pg: "15"
             pooler: "none"
@@ -115,10 +124,21 @@ jobs:
           "$RUNNER_TEMP/$name/auditstream" --version | grep -qx "auditstream $AUDITSTREAM_ENGINE_VERSION"
           echo "AUDITSTREAM_ENGINE_BIN=$RUNNER_TEMP/$name/auditstream" >>"$GITHUB_ENV"
       - run: scripts/ci/postgresql.sh "${{ matrix.pg }}" "${{ matrix.pooler }}"
-      - run: uv run --no-sync python -m pytest tests/conformance tests/integration
+      - if: matrix.inherit != '1'
+        run: uv run --no-sync python -m pytest tests/conformance tests/integration
         env:
           # The sqlalchemy_line fixture fails the job when SQLAlchemy is not on this line.
           AUDITSTREAM_TEST_SQLALCHEMY: ${{ matrix.sqlalchemy }}
+      - if: matrix.inherit == '1'
+        run: |
+          set -euo pipefail
+          uv run --no-sync python -c "import sys; sys.exit(sys.flags.thread_inherit_context != 1)"
+          uv run --no-sync python -m pytest tests/unit/test_scope.py \
+            tests/integration/test_concurrency.py tests/integration/test_sqlalchemy_concurrency.py \
+            tests/integration/test_flask_concurrency.py
+        env:
+          AUDITSTREAM_TEST_SQLALCHEMY: ${{ matrix.sqlalchemy }}
+          PYTHON_THREAD_INHERIT_CONTEXT: "1"
       - name: No tagged statement prepared on the server
         if: always()
         run: uv run --no-sync python scripts/ci/check_prepared.py "$POSTGRESQL_LOG"
