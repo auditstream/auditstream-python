@@ -13,8 +13,9 @@ SQLAlchemy calls `execute` or `executemany`, in the calling thread, so ORM flush
 tagged statement is never prepared on the server. Not tagged: `stream_results` and `yield_per`,
 which use server-side cursors whose functions write at each `FETCH`, and the driver's `COMMIT`,
 where deferred constraint triggers write; inside the transaction, `SET_CONFIG_SQL` covers both
-(see `auditstream.psycopg`), until the transaction ends, a savepoint rollback or another
-`SET_CONFIG_SQL`, nested scopes and other users of the connection included.
+(see `auditstream.psycopg`). Its actor holds until the transaction ends or another
+`SET_CONFIG_SQL` runs, nested scopes and other users of the connection included; only a
+rollback to a savepoint opened before it undoes it.
 """
 
 from __future__ import annotations

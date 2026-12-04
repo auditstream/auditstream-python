@@ -1,11 +1,13 @@
-"""F-009 (item 308-27): `SET_CONFIG_SQL` fixes the actor until the transaction ends or a savepoint
-rollback undoes it. The engine reads `auditstream.actor` before the comment (spec/transport.md
-"Resolution precedence"), so a nested scope, or another thread on a shared psycopg2 connection,
-records the actor that `SET_CONFIG_SQL` set; the next transaction is tagged again.
+"""F-009 (item 308-27): `SET_CONFIG_SQL` fixes the actor until the transaction ends or another
+`SET_CONFIG_SQL` runs; only a rollback to a savepoint opened before it undoes it. The engine
+reads `auditstream.actor` before the comment (spec/transport.md "Resolution precedence"), so a
+nested scope, or another thread on a shared psycopg2 connection, records the actor that
+`SET_CONFIG_SQL` set; the next transaction is tagged again.
 
-The plan's proof test asserted the README's old promise, ("billing", "comment"), which the spec
-rules out; these tests pin the spec's rule, and tests/unit/test_set_config_docs_f009.py is the
-one that fails before the fix."""
+The plan's proof test (test_f009_nested_scope_after_set_config_records_the_nested_actor) is
+replaced, not added: it asserted the README's old promise, ("billing", "comment"), which the
+spec rules out. These tests pin the spec's rule and pass before and after the fix;
+tests/unit/test_set_config_docs_f009.py is the one that fails before it."""
 
 from __future__ import annotations
 
@@ -63,7 +65,7 @@ def test_f009_set_config_overrides_a_nested_scope_until_the_transaction_ends(con
     assert recorded(conn) == [("billing", "comment")]
 
 
-def test_f009_a_savepoint_rollback_undoes_set_config(conn: Any) -> None:
+def test_f009_a_rollback_to_a_savepoint_opened_before_undoes_set_config(conn: Any) -> None:
     run = str(uuid.uuid4())
     cur = conn.cursor()
     with audit.scope(ALICE):
@@ -104,3 +106,16 @@ def test_f009_set_config_overrides_another_thread_on_a_shared_psycopg2_connectio
     finally:
         conn.rollback()
         conn.close()
+
+
+def test_f009_a_rollback_to_a_savepoint_opened_after_keeps_set_config(conn: Any) -> None:
+    run = str(uuid.uuid4())
+    cur = conn.cursor()
+    with audit.scope(ALICE):
+        cur.execute(SET_CONFIG_SQL, (audit.set_config_value(),))
+        cur.execute("SAVEPOINT f009")
+        cur.execute(INSERT, (run, "alice"))
+        cur.execute("ROLLBACK TO SAVEPOINT f009")
+        with audit.scope(BILLING):
+            cur.execute(INSERT, (run, "billing"))
+    assert recorded(conn) == [("alice", "set_config")]

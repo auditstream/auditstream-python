@@ -96,9 +96,10 @@ psycopg pool at startup, outside any scope: its workers keep the context they st
 [Threads and pools](docs/sqlalchemy.md#threads-and-pools). Inside a generator, open the scope
 around the work only, never across a `yield`, or the consumer gets its actor.
 `audit.set_config_value()` is the parameter of `SET_CONFIG_SQL`, which works only inside an
-explicit transaction and wins over the comment: it fixes the actor until the transaction ends, a
-savepoint rollback or another `SET_CONFIG_SQL`, nested scopes and other users of the connection
-(threads sharing a psycopg2 connection) included. `SET LOCAL` with a literal is not offered: no
+explicit transaction and wins over the comment: the actor holds until the transaction ends or
+another `SET_CONFIG_SQL` runs, nested scopes and other users of the connection (threads or
+asyncio tasks sharing it, with either driver) included; only a rollback to a savepoint opened
+before it undoes it. `SET LOCAL` with a literal is not offered: no
 actor JSON is ever quoted by hand.
 
 ### Numbers in unknown keys
@@ -209,8 +210,9 @@ inside a scope:
   `yield_per`): the functions they run write at each `FETCH`.
 
 Inside an explicit transaction, `SET_CONFIG_SQL` with `audit.set_config_value()` sets the actor
-until the transaction ends, a savepoint rollback or another `SET_CONFIG_SQL`, its `COMMIT`,
-nested scopes and other users of the connection included, and covers all three. An autocommit
+for the rest of the transaction, its `COMMIT` included, and covers all three. The actor holds
+until the transaction ends or another `SET_CONFIG_SQL` runs, nested scopes and other users of
+the connection included; only a rollback to a savepoint opened before it undoes it. An autocommit
 connection has no transaction for it: run `SET_CONFIG_SQL` there and a `WITH HOLD` cursor still
 records NULL, so declare such a cursor inside an explicit transaction.
 

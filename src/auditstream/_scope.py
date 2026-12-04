@@ -21,9 +21,9 @@ _current: ContextVar[Scope | None] = ContextVar("auditstream_scope", default=Non
 
 SET_CONFIG_SQL: Final = "SELECT pg_catalog.set_config('auditstream.actor', %s, true)"
 """Sets the actor for the current transaction only; pass `audit.set_config_value()` as its
-parameter, inside an explicit transaction. It takes precedence over the comment: it fixes the
-actor until the transaction ends, a savepoint rollback or another `SET_CONFIG_SQL`, nested scopes
-and other users of the connection included."""
+parameter, inside an explicit transaction. It takes precedence over the comment: the actor holds
+until the transaction ends or another `SET_CONFIG_SQL` runs, nested scopes and other users of
+the connection included; only a rollback to a savepoint opened before it undoes it."""
 
 
 def _exit(scope: Scope | None, token: Token[Scope | None], *, unwind: bool = False) -> None:

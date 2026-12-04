@@ -19,9 +19,10 @@ record a NULL actor, even inside a scope: deferred constraint triggers and other
 `COMMIT`; the functions of a `WITH HOLD` named cursor, which write when the transaction of the
 `DECLARE` commits, or at the `DECLARE` itself in autocommit; the functions of a named cursor,
 which write at each `FETCH`. Inside an explicit transaction, `SET_CONFIG_SQL` sets the actor
-for all of them, `COMMIT` included, until the transaction ends, a savepoint rollback or another
-`SET_CONFIG_SQL`, nested scopes and other users of the connection (threads sharing it)
-included; in autocommit there is no transaction for it. A cursor
+for all of them, `COMMIT` included; in autocommit there is no transaction for it. The actor
+holds until the transaction ends or another `SET_CONFIG_SQL` runs, nested scopes and other users
+of the connection (threads sharing it) included; only a rollback to a savepoint opened before it
+undoes it. A cursor
 constructed directly (`extensions.cursor(conn)`): use `conn.cursor()` or
 `audited_cursor_class(extensions.cursor)(conn)`. A `cursor_factory` set on a connection that
 `instrument()` configured: a pool keeps that factory for later borrowers, so a pool takes
