@@ -146,7 +146,12 @@ opt-in: the SDK never fills them; set them only where that exposure is accepted.
 
 ## psycopg 3
 
+Here `dsn` is the connection string; the pools need the `psycopg-pool` package.
+
 ```python
+import psycopg
+from psycopg_pool import AsyncConnectionPool, ConnectionPool
+
 from auditstream.psycopg import AuditConnection, AsyncAuditConnection, instrument
 
 conn = AuditConnection.connect(dsn)  # or instrument(psycopg.connect(dsn))
