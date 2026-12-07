@@ -92,6 +92,8 @@ The extension wraps `app.wsgi_app`: each request runs in a fresh copy of the wor
 lasts until the server closes the response: streamed responses write with the request's actor,
 with or without `stream_with_context`. Error handlers, `teardown_request` and
 `teardown_appcontext` functions run under it too.
+Calling `app.preprocess_request()` again inside a request resolves the actor again: if the
+resolver then returns `None`, the request goes on without a scope, as in a context pushed by hand.
 
 A request context pushed by hand (`app.test_request_context()`, or one pushed inside a request)
 runs no `before_request` function, so it opens no scope by itself (see
