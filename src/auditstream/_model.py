@@ -14,7 +14,6 @@ import numbers
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from types import MappingProxyType
 from typing import Any, Literal, NoReturn, TypeAlias, cast, final
 
 from auditstream.errors import (
@@ -210,9 +209,34 @@ def _extra(
     return copied
 
 
+class _ReadOnlyDict(dict[str, JSONValue]):
+    """The `extra` of a model: a `dict` whose mutating methods raise `TypeError` (S-013).
+
+    Not a `MappingProxyType`, which `copy.deepcopy` and `pickle` refuse. Built only by `_freeze`;
+    `__reduce__` rebuilds it read-only, and calling the class, as `dataclasses.asdict` and
+    `copy.copy` do for a `dict` subclass, gives a plain `dict`.
+    """
+
+    __slots__ = ()
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> dict[str, JSONValue]:  # type: ignore[misc]
+        return dict(*args, **kwargs)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_freeze, (dict(self),))
+
+    def _read_only(self, *args: object, **kwargs: object) -> NoReturn:
+        raise TypeError("extra is read-only")
+
+    __setitem__ = __delitem__ = __ior__ = _read_only
+    clear = pop = popitem = setdefault = update = _read_only
+
+
 def _freeze(extra: dict[str, JSONValue]) -> Mapping[str, JSONValue]:
     """Read-only, over copied containers: a caller's later change cannot alter it."""
-    return MappingProxyType(extra)
+    frozen = dict.__new__(_ReadOnlyDict)
+    dict.update(frozen, extra)
+    return frozen
 
 
 def _actor_type(value: object, where: str) -> ActorType:
@@ -577,6 +601,10 @@ class Scope:
 
     def __delattr__(self, name: str) -> None:
         raise AttributeError(f"Scope is immutable: cannot delete {name!r}")
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # `copy` and `pickle` build it again, validated, instead of setting its slots (S-013).
+        return (Scope.build, (self.actor, self.context))
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, Scope) and other.json == self.json

@@ -121,6 +121,10 @@ The canonical JSON of the actor and its context must fit in 512 UTF-8 bytes. An 
 too deep to fit, an object with too many keys) raises `PayloadTooLargeError` as soon as
 it is built, before it is copied or serialized; `Scope.build` checks the whole payload.
 
+`Actor`, `Principal`, `Context` and `Scope` are immutable, and `extra` is a read-only `dict`
+holding copies of what was given. They survive `copy.deepcopy` and `pickle`; a pickled `Scope` is
+built and validated again when loaded. `dataclasses.asdict` gives plain, mutable `dict` values.
+
 ### What the tag reveals
 
 The actor and its context travel in the SQL text, base64url-encoded, not encrypted. Whoever can

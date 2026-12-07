@@ -4,7 +4,10 @@ inputs and validation parity"), canonical JSON and base64url, immutability."""
 from __future__ import annotations
 
 import base64
+import copy
+import dataclasses
 import json
+import pickle
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -334,6 +337,58 @@ def test_extra_is_a_read_only_copy() -> None:
     assert actor.extra == {"list": [1], "obj": {"a": 1}}
     with pytest.raises(TypeError):
         actor.extra["new"] = 1  # type: ignore[index]
+
+
+def test_models_survive_deepcopy_pickle_and_asdict() -> None:
+    # S-013: a MappingProxyType in `extra` made copy and pickle raise TypeError.
+    principal = Principal("user", "usr_1", tenant="t", extra={"p": [1]})
+    actor = Actor.ai_agent("agent_1", on_behalf_of=principal, extra={"k": {"n": [1, 2]}})
+    context = Context(request_id="req_1", extra={"x": 1})
+    scope = Scope.build(actor, context)
+    for model in (principal, actor, context, scope):
+        assert copy.deepcopy(model) == model
+        assert copy.copy(model) == model
+        assert pickle.loads(pickle.dumps(model)) == model
+    restored = pickle.loads(pickle.dumps(scope))
+    assert (restored.json, restored.comment) == (scope.json, scope.comment)
+    assert restored.actor.on_behalf_of == principal
+    plain = dataclasses.asdict(actor)
+    assert plain == {
+        "type": "ai_agent",
+        "id": "agent_1",
+        "on_behalf_of": {"type": "user", "id": "usr_1", "tenant": "t", "extra": {"p": [1]}},
+        "tenant": None,
+        "extra": {"k": {"n": [1, 2]}},
+    }
+    assert type(plain["extra"]) is dict
+    assert type(plain["on_behalf_of"]["extra"]) is dict
+    plain["extra"]["k"] = 1  # a plain copy: the actor does not change
+    assert dataclasses.asdict(context)["extra"] == {"x": 1}
+    for copied in (actor, copy.deepcopy(actor), pickle.loads(pickle.dumps(actor))):
+        assert copied.extra == {"k": {"n": [1, 2]}}
+        with pytest.raises(TypeError):
+            copied.extra["k"] = 1  # type: ignore[index]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda extra: extra.__delitem__("k"),
+        lambda extra: extra.clear(),
+        lambda extra: extra.pop("k"),
+        lambda extra: extra.popitem(),
+        lambda extra: extra.setdefault("n", 1),
+        lambda extra: extra.update(n=1),
+        lambda extra: extra.__ior__({"n": 1}),
+    ],
+    ids=["del", "clear", "pop", "popitem", "setdefault", "update", "ior"],
+)
+def test_extra_refuses_every_mutating_method(mutate: Any) -> None:
+    actor = Actor.user("u", extra={"k": "v"})
+    with pytest.raises(TypeError, match="extra is read-only"):
+        mutate(actor.extra)
+    assert actor.extra == {"k": "v"}
+    assert json.loads(json.dumps(actor.extra)) == {"k": "v"}
 
 
 def test_a_scope_does_not_change_once_built() -> None:
