@@ -75,12 +75,18 @@ application's, so add it there.
 
 Not denied: views marked with `ext.exempt`, Flask's static views, automatic `OPTIONS` answers
 (CORS preflights), and routing errors (404, 405, trailing-slash redirects), where no view runs.
-Put `@ext.exempt` below the route decorator; decorators above it keep the mark when they use
-`functools.wraps`. An exemption belongs to the extension that made it.
+An exemption covers the very function `ext.exempt` returned, on the apps of the extension that
+made it, and no function built from it: an endpoint registered as `admin_only(health)` is not
+exempt, even when `admin_only` uses `functools.wraps`. So put `@ext.exempt` right under the route
+decorator, with every other decorator below it; with `add_url_rule`, pass
+`view_func=ext.exempt(decorated)`. A decorator above `@ext.exempt` registers another function,
+which is not exempt: the endpoint answers 401 without an actor, so the mistake fails closed and
+shows on the first request.
 
 ```python
 @app.get("/health")
 @ext.exempt
+@cache_control(max_age=60)  # other decorators go below
 def health():
     return "ok"
 ```
