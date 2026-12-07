@@ -60,7 +60,7 @@ def test_other_dialects_are_refused(url: str, named: str) -> None:
 
 def test_async_engines_are_refused() -> None:
     """An `AsyncEngine` is not an `Engine`: it is recognized by its `sync_engine` (the real one
-    needs greenlet, which the dev group leaves out: it has no wheel for Python 3.15)."""
+    needs greenlet, which this test does not rely on)."""
     async_engine: Any = types.SimpleNamespace(
         sync_engine=sqlalchemy.create_engine("postgresql+psycopg_async://")
     )

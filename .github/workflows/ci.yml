@@ -41,8 +41,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-    # Python 3.15 is allowed to fail until gevent and psycopg2 ship wheels for it; it becomes
-    # required then.
+    # Python 3.15 is allowed to fail while it is a pre-release (gevent and psycopg2 now ship
+    # wheels for it, so it is expected to pass).
     continue-on-error: ${{ matrix.python == '3.15' }}
     strategy:
       fail-fast: false

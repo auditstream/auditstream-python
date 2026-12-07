@@ -63,8 +63,7 @@ def in_thread(fn: Any) -> None:
 
 
 def in_greenlet(fn: Any) -> None:
-    # Imported here: gevent has no wheel for Python 3.15 yet (pyproject.toml), where only this
-    # test fails, as the gunicorn gevent test does.
+    # Imported here, the only test of this module that needs gevent.
     import gevent  # noqa: PLC0415
 
     gevent.spawn(fn).get()
