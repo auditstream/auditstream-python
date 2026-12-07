@@ -182,7 +182,10 @@ request does, or open `audit.scope(...)` around the code under test.
 ## Flask-SQLAlchemy and Flask-Migrate
 
 `sqlalchemy=db` instruments every engine of `db` for the app, binds included. Initialize
-`Auditstream` after `db.init_app(app)`; otherwise it raises `RuntimeError`. Flask-SQLAlchemy's
+`Auditstream` after `db.init_app(app)`; otherwise it raises `RuntimeError`. An app with an
+engine or bind on another dialect than `postgresql+psycopg` or `postgresql+psycopg2` (a SQLite
+cache, say) is refused with `UnsupportedDriverError`: every engine is checked first, so nothing
+is instrumented then, and the app is left without the extension. Flask-SQLAlchemy's
 session is scoped to the app context, so requests never share one; flush or commit inside the
 request. Writes that deferred constraint triggers make at that commit carry no tag: see "Not
 tagged" in [docs/sqlalchemy.md](sqlalchemy.md) for `SET_CONFIG_SQL`.
