@@ -57,6 +57,8 @@ def test_a_prepared_tagged_statement_fails(tmp_path: Path, line: str) -> None:
         "PREPARE p AS SELECT 1 /*auditstream='x'*/\n",
         "@@2026-12-04 10:00:01.000 UTC [1] LOG:  duration: 0.120 ms  execute <unnamed>: "
         "/* leading */ prepare p as select 1\n  /*auditstream='x'*/\n",
+        # A PREPARE after `;` in the same unnamed execution, as for `statement:` above.
+        f"@@t [1] LOG:  execute <unnamed>: SELECT 0; PREPARE p AS SELECT 1 /*{TAG}*/\n",
     ],
 )
 def test_a_tagged_prepare_in_an_unnamed_execution_fails(tmp_path: Path, entry: str) -> None:
