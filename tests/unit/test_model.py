@@ -1,0 +1,412 @@
+"""The actor and context model: validation (`spec/actor.md`, `spec/transport.md` "Malformed
+inputs and validation parity"), canonical JSON and base64url, immutability."""
+
+from __future__ import annotations
+
+import base64
+import json
+from collections.abc import Mapping
+from typing import Any
+
+import pytest
+
+import auditstream
+from auditstream import (
+    Actor,
+    AuditstreamError,
+    Context,
+    InvalidActorError,
+    InvalidContextError,
+    PayloadTooLargeError,
+    Principal,
+    Scope,
+    errors,
+    safe_request_id,
+)
+from auditstream.transport import encode
+
+# Worked examples of spec/transport.md, "Canonical JSON and base64url encoding".
+MINIMAL_JSON = '{"type":"user","id":"usr_42"}'
+MINIMAL_ENCODED = "eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzQyIn0"
+AGENT_JSON = (
+    '{"type":"ai_agent","id":"billing-agent","onBehalfOf":{"type":"user","id":"usr_42"},'
+    '"tenant":"org_acme"}'
+)
+AGENT_ENCODED = (
+    "eyJ0eXBlIjoiYWlfYWdlbnQiLCJpZCI6ImJpbGxpbmctYWdlbnQiLCJvbkJlaGFsZk9mIjp7InR5cGUiOiJ1c2VyIi"
+    "wiaWQiOiJ1c3JfNDIifSwidGVuYW50Ijoib3JnX2FjbWUifQ"
+)
+
+
+# Worked examples
+
+
+def test_minimal_user_worked_example() -> None:
+    scope = Scope.build(Actor.user("usr_42"))
+    # The spec calls it 30 bytes; the text it shows is 29.
+    assert scope.json == MINIMAL_JSON
+    assert scope.encoded == MINIMAL_ENCODED
+    assert scope.comment == f"/*auditstream='{MINIMAL_ENCODED}'*/"
+    assert encode(Actor.user("usr_42")) == MINIMAL_ENCODED
+
+
+def test_ai_agent_worked_example() -> None:
+    actor = Actor.ai_agent(
+        "billing-agent", on_behalf_of=Principal("user", "usr_42"), tenant="org_acme"
+    )
+    scope = Scope.build(actor)
+    assert scope.json == AGENT_JSON
+    assert len(scope.json.encode()) == 103
+    assert scope.encoded == AGENT_ENCODED
+    assert len(scope.encoded) == 138
+
+
+@pytest.mark.parametrize("kind", ["user", "api_key", "ai_agent", "service", "system"])
+def test_each_constructor_sets_its_type(kind: str) -> None:
+    actor = getattr(Actor, kind)("x", tenant="t")
+    assert actor == Actor(kind, "x", tenant="t")  # type: ignore[arg-type]
+    assert Scope.build(actor).json == f'{{"type":"{kind}","id":"x","tenant":"t"}}'
+
+
+# Validation: one case per bullet of "Malformed inputs" that applies to an encoder.
+
+A = InvalidActorError
+C = InvalidContextError
+USER = {"type": "user", "id": "u"}
+AGENT = {"type": "ai_agent", "id": "a"}
+
+# (case, payload, error, part of the message)
+ACTOR_PAYLOADS: list[tuple[str, Mapping[str, Any], type[AuditstreamError], str]] = [
+    ("missing-type", {"id": "u"}, A, "actor.type must be one of"),
+    ("non-string-type", {"type": 1, "id": "u"}, A, "actor.type must be one of"),
+    ("unknown-type", {"type": "bot", "id": "u"}, A, "actor.type must be one of"),
+    ("missing-id", {"type": "user"}, A, "actor.id must be a non-empty string"),
+    ("non-string-id", {"type": "user", "id": 42}, A, "actor.id must be"),
+    ("empty-id", {"type": "user", "id": ""}, A, "actor.id must be"),
+    ("empty-tenant", {**USER, "tenant": ""}, A, "actor.tenant"),
+    ("null-tenant", {**USER, "tenant": None}, A, "actor.tenant"),
+    ("number-tenant", {**USER, "tenant": 3}, A, "actor.tenant"),
+    ("obo-not-object", {**AGENT, "onBehalfOf": "u"}, A, "actor.onBehalfOf must be a JSON object"),
+    ("obo-null", {**AGENT, "onBehalfOf": None}, A, "actor.onBehalfOf must be a JSON object"),
+    ("obo-bad-type", {**AGENT, "onBehalfOf": {"type": "x", "id": "u"}}, A, "onBehalfOf.type"),
+    ("obo-empty-id", {**AGENT, "onBehalfOf": {"type": "user", "id": ""}}, A, "onBehalfOf.id"),
+    ("obo-empty-tenant", {**AGENT, "onBehalfOf": {**USER, "tenant": ""}}, A, "onBehalfOf.tenant"),
+    ("obo-nested", {**AGENT, "onBehalfOf": {**AGENT, "onBehalfOf": USER}}, A, "one level at most"),
+    ("obo-nested-null", {**AGENT, "onBehalfOf": {**USER, "onBehalfOf": None}}, A, "one level"),
+    ("context-not-object", {**USER, "context": "web"}, C, "context must be a JSON object"),
+    ("context-null", {**USER, "context": None}, C, "context must be a JSON object"),
+    ("context-empty-field", {**USER, "context": {"source": ""}}, C, "context.source"),
+    ("context-non-string-field", {**USER, "context": {"ip": 127}}, C, "context.ip"),
+    ("context-null-field", {**USER, "context": {"userAgent": None}}, C, "context.userAgent"),
+    ("nul-in-id", {"type": "user", "id": "a\x00b"}, A, "actor.id must not contain NUL"),
+    ("nul-in-key", {**USER, "k\x00": 1}, A, "has a key that contains NUL"),
+    ("nul-deep", {**USER, "x": [{"y": ["\x00"]}]}, A, "['x'][0]['y'][0] must not contain NUL"),
+    ("nul-in-context-key", {**USER, "context": {"a": {"\x00": 1}}}, C, "key that contains NUL"),
+    ("surrogate-in-id", {"type": "user", "id": "a\ud800"}, A, "actor.id must not contain a lone"),
+    ("surrogate-in-tenant", {**USER, "tenant": "\udfff"}, A, "lone surrogate"),
+    ("surrogate-in-key", {**USER, "\udc00": 1}, A, "has a key that contains a lone surrogate"),
+    ("surrogate-in-context", {**USER, "context": {"requestId": "\ud83d"}}, C, "a lone surrogate"),
+    ("non-string-key", {**USER, 1: "x"}, A, "has a key that is not a string"),
+    ("non-json-value", {**USER, "x": {1, 2}}, A, "actor.extra['x'] must be a JSON value, not set"),
+    ("bytes-value", {**USER, "x": b"raw"}, A, "must be a JSON value, not bytes"),
+]
+
+
+@pytest.mark.parametrize(
+    ("payload", "error", "message"),
+    [pytest.param(p, e, m, id=name) for name, p, e, m in ACTOR_PAYLOADS],
+)
+def test_malformed_payload_is_rejected(
+    payload: Mapping[str, Any], error: type[AuditstreamError], message: str
+) -> None:
+    with pytest.raises(error) as raised:
+        Scope.from_payload(payload)
+    assert type(raised.value) is error
+    assert message in str(raised.value)
+
+
+def test_payload_that_is_not_an_object() -> None:
+    with pytest.raises(InvalidActorError, match="actor must be a JSON object"):
+        Scope.from_payload(["user"])  # type: ignore[arg-type]
+
+
+def test_keyword_constructors_validate_too() -> None:
+    with pytest.raises(InvalidActorError):
+        Actor("robot", "x")  # type: ignore[arg-type]
+    with pytest.raises(InvalidActorError):
+        Actor.user("")
+    with pytest.raises(InvalidActorError):
+        Actor.user("u", tenant="")
+    with pytest.raises(InvalidActorError, match=r"actor\.onBehalfOf must be a Principal"):
+        Actor.ai_agent("a", on_behalf_of=Actor.user("u"))  # type: ignore[arg-type]
+    with pytest.raises(InvalidActorError, match=r"actor\.onBehalfOf\.id"):
+        Principal("user", "")
+    with pytest.raises(InvalidContextError, match=r"context\.requestId"):
+        Context(request_id="")
+    with pytest.raises(InvalidContextError, match=r"context\.userAgent"):
+        Context(user_agent="\x00")
+    with pytest.raises(InvalidActorError, match=r"actor\.extra must be a mapping"):
+        Actor.user("u", extra=[1])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("key", ["type", "id", "onBehalfOf", "tenant", "context"])
+def test_actor_extra_cannot_set_a_known_key(key: str) -> None:
+    with pytest.raises(InvalidActorError, match=f"must not hold the key '{key}'"):
+        Actor.user("u", extra={key: "x"})
+
+
+@pytest.mark.parametrize("key", ["type", "id", "tenant", "onBehalfOf"])
+def test_principal_extra_cannot_set_a_known_key(key: str) -> None:
+    with pytest.raises(InvalidActorError, match=f"must not hold the key '{key}'"):
+        Principal("user", "u", extra={key: "x"})
+
+
+@pytest.mark.parametrize("key", ["requestId", "source", "ip", "userAgent"])
+def test_context_extra_cannot_set_a_known_key(key: str) -> None:
+    with pytest.raises(InvalidContextError, match=f"must not hold the key '{key}'"):
+        Context(extra={key: "x"})
+
+
+def test_unknown_keys_of_another_object_are_allowed() -> None:
+    # spec/transport.md: unknown keys in actor, onBehalfOf and context stay permitted.
+    payload = {
+        "type": "ai_agent",
+        "id": "a",
+        "onBehalfOf": {"type": "user", "id": "u", "context": "c"},
+        "context": {"type": "t"},
+        "requestId": "r",
+    }
+    assert Scope.from_payload(payload).json == (
+        '{"type":"ai_agent","id":"a","onBehalfOf":{"type":"user","id":"u","context":"c"},'
+        '"context":{"type":"t"},"requestId":"r"}'
+    )
+
+
+def test_actor_from_dict_refuses_context() -> None:
+    with pytest.raises(InvalidActorError, match=r"use Scope\.from_payload"):
+        Actor.from_dict({"type": "user", "id": "u", "context": {}})
+
+
+def test_messages_never_hold_values() -> None:
+    secret = "s3cr3t-value"
+    cases: list[Mapping[str, Any]] = [
+        {"type": secret, "id": "u"},
+        {"type": "user", "id": secret + "\x00"},
+        {"type": "user", "id": "u", "tenant": secret + "\ud800"},
+        {"type": "user", "id": "u", "x": [secret + "\x00"]},
+        {"type": "user", "id": "u", "context": {"source": secret + "\x00"}},
+        {"type": "user", "id": "u" * 600},
+    ]
+    for payload in cases:
+        with pytest.raises(AuditstreamError) as raised:
+            Scope.from_payload(payload)
+        assert secret not in str(raised.value)
+        assert "uuuu" not in str(raised.value)
+
+
+# Size limit
+
+
+def test_size_limit_counts_utf8_bytes() -> None:
+    # 23 bytes of JSON around the ID, 244 two-byte characters, then one or two ASCII ones.
+    assert len(Scope.build(Actor.user("é" * 244 + "a")).json.encode()) == 512
+    with pytest.raises(PayloadTooLargeError, match="513 UTF-8 bytes, over the limit of 512"):
+        Scope.build(Actor.user("é" * 244 + "ab"))
+
+
+def test_size_limit_covers_the_context() -> None:
+    actor = Actor.user("u")
+    room = 512 - len('{"type":"user","id":"u","context":{"requestId":""}}')
+    assert len(Scope.build(actor, Context(request_id="r" * room)).json.encode()) == 512
+    with pytest.raises(PayloadTooLargeError):
+        Scope.build(actor, Context(request_id="r" * (room + 1)))
+
+
+def test_deep_nesting_is_too_large_without_recursing_forever() -> None:
+    value: list[Any] = []
+    for _ in range(5000):
+        value = [value]
+    with pytest.raises(PayloadTooLargeError, match="nested more than 256 levels"):
+        Actor.user("u", extra={"x": value})
+    cycle: list[Any] = []
+    cycle.append(cycle)
+    with pytest.raises(PayloadTooLargeError):
+        Actor.user("u", extra={"x": cycle})
+
+
+# Canonical JSON
+
+
+def test_known_keys_come_first_in_fixed_order() -> None:
+    actor = Actor.from_dict(
+        {
+            "z": 1,
+            "tenant": "t",
+            "onBehalfOf": {"a": 2, "tenant": "pt", "id": "p", "type": "user"},
+            "id": "i",
+            "type": "service",
+        }
+    )
+    context = Context.from_dict(
+        {"b": 3, "userAgent": "ua", "ip": "ip", "source": "s", "requestId": "r"}
+    )
+    assert Scope.build(actor, context).json == (
+        '{"type":"service","id":"i","onBehalfOf":{"type":"user","id":"p","tenant":"pt","a":2},'
+        '"tenant":"t","context":{"requestId":"r","source":"s","ip":"ip","userAgent":"ua","b":3},'
+        '"z":1}'
+    )
+
+
+def test_unknown_keys_sort_by_utf16_code_units() -> None:
+    # U+1F600 is the surrogate pair D83D DE00, which sorts before U+FFFF in UTF-16, after it in
+    # code points. The TypeScript SDK sorts by code units. "10" before "9" is the spec's
+    # lexicographic order; JavaScript would write array-index keys first (PROGRESS.md).
+    keys = ["￿", "\U0001f600", "é", "b", "B", "a", "_", "10", "9"]
+    actor = Actor.user("u", extra=dict.fromkeys(keys, 0))
+    order = list(json.loads(Scope.build(actor).json))[2:]
+    assert order == ["10", "9", "B", "_", "a", "b", "é", "\U0001f600", "￿"]
+
+
+def test_nested_objects_keep_their_order() -> None:
+    actor = Actor.user("u", extra={"x": {"b": 1, "a": 2}})
+    assert Scope.build(actor).json == '{"type":"user","id":"u","x":{"b":1,"a":2}}'
+
+
+def test_strings_are_raw_utf8_and_escaped_as_json_stringify_does() -> None:
+    actor = Actor.user("usuário-日本語-🚀", extra={"s": '"\\/\n\r\t\b\f\x01\x1f\x7f\u2028'})
+    assert Scope.build(actor).json == (
+        '{"type":"user","id":"usuário-日本語-🚀","s":"\\"\\\\/\\n\\r\\t\\b\\f\\u0001\\u001f\x7f\u2028"}'
+    )
+
+
+def test_encoded_is_unpadded_base64url_of_the_json() -> None:
+    for identifier in ("a", "ab", "abc", "usr?>~?>>_?1"):
+        scope = Scope.build(Actor.user(identifier))
+        padded = scope.encoded + "=" * (-len(scope.encoded) % 4)
+        assert base64.urlsafe_b64decode(padded).decode() == scope.json
+        assert "=" not in scope.encoded
+        assert set(scope.encoded) <= set(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        )
+
+
+def test_an_empty_context_is_dropped() -> None:
+    scope = Scope.build(Actor.user("usr_42"), Context())
+    assert scope.context is None
+    assert scope.json == MINIMAL_JSON
+    assert Scope.from_payload({"type": "user", "id": "usr_42", "context": {}}).json == MINIMAL_JSON
+
+
+def test_a_context_with_only_unknown_keys_is_kept() -> None:
+    scope = Scope.build(Actor.user("u"), Context(extra={"k": "v"}))
+    assert scope.context == Context(extra={"k": "v"})
+    assert scope.json == '{"type":"user","id":"u","context":{"k":"v"}}'
+
+
+def test_build_accepts_mappings() -> None:
+    scope = Scope.build({"type": "user", "id": "usr_42"}, {"requestId": "r"})
+    assert scope.actor == Actor.user("usr_42")
+    assert scope.context == Context(request_id="r")
+
+
+def test_to_dict_and_from_dict_round_trip() -> None:
+    payload = json.loads(AGENT_JSON)
+    actor = Actor.from_dict(payload)
+    assert actor.to_dict() == payload
+    assert json.dumps(actor.to_dict(), separators=(",", ":")) == AGENT_JSON
+    context = Context.from_dict({"requestId": "r", "userAgent": "ua", "x": [1]})
+    assert context == Context(request_id="r", user_agent="ua", extra={"x": [1]})
+    assert context.to_dict() == {"requestId": "r", "userAgent": "ua", "x": [1]}
+    principal = Principal.from_dict({"type": "user", "id": "u", "tenant": "t", "k": True})
+    assert principal.to_dict() == {"type": "user", "id": "u", "tenant": "t", "k": True}
+
+
+# Immutability
+
+
+def test_extra_is_a_read_only_copy() -> None:
+    source: dict[str, Any] = {"list": [1], "obj": {"a": 1}}
+    actor = Actor.user("u", extra=source)
+    source["list"].append(2)
+    source["obj"]["a"] = 2
+    source["new"] = 3
+    assert actor.extra == {"list": [1], "obj": {"a": 1}}
+    with pytest.raises(TypeError):
+        actor.extra["new"] = 1  # type: ignore[index]
+
+
+def test_a_scope_does_not_change_once_built() -> None:
+    actor = Actor.user("u", extra={"list": [1]})
+    scope = Scope.build(actor)
+    reachable = actor.extra["list"]
+    assert isinstance(reachable, list)
+    reachable.append("\x00")
+    assert scope.json == '{"type":"user","id":"u","list":[1]}'
+    # Building again validates again: the change cannot slip into a new payload.
+    with pytest.raises(InvalidActorError, match="must not contain NUL"):
+        Scope.build(actor)
+
+
+def test_models_are_frozen_and_hashable() -> None:
+    actor = Actor.user("u", extra={"x": [1]})
+    with pytest.raises(AttributeError):
+        actor.id = "v"  # type: ignore[misc]
+    assert hash(actor) == hash(Actor.user("u", extra={"x": [1]}))
+    assert actor != Actor.user("u", extra={"x": [2]})
+    assert len({Context(source="s"), Context(source="s")}) == 1
+
+
+def test_scope_is_immutable_and_built_only_by_the_sdk() -> None:
+    with pytest.raises(TypeError, match=r"use Scope.build\(\)"):
+        Scope()
+    scope = Scope.build(Actor.user("usr_42"))
+    with pytest.raises(AttributeError, match="immutable"):
+        scope.json = "{}"  # type: ignore[misc]
+    with pytest.raises(AttributeError, match="immutable"):
+        del scope.comment
+    assert scope == Scope.from_payload({"type": "user", "id": "usr_42"})
+    assert hash(scope) == hash(Scope.build(Actor.user("usr_42")))
+    assert repr(scope).startswith("Scope(actor=Actor(type='user', id='usr_42'")
+
+
+def test_string_subclasses_are_stored_as_str() -> None:
+    class Name(str):
+        __slots__ = ()
+
+    actor = Actor.user(Name("u"), tenant=Name("t"), extra={Name("k"): Name("v")})
+    assert type(actor.id) is str
+    assert type(actor.tenant) is str
+    assert all(type(key) is str and type(value) is str for key, value in actor.extra.items())
+
+
+# safe_request_id
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("req_01.A-b", "req_01.A-b"),
+        ("r" * 64, "r" * 64),
+        ("r" * 65, None),
+        ("", None),
+        (None, None),
+        ("a b", None),
+        ("a\n", None),
+        ("a\x00", None),
+        ("é", None),
+        ("a/b", None),
+    ],
+)
+def test_safe_request_id(value: str | None, expected: str | None) -> None:
+    assert safe_request_id(value) == expected
+
+
+def test_safe_request_id_max_length() -> None:
+    assert safe_request_id("abcd", max_length=4) == "abcd"
+    assert safe_request_id("abcd", 3) is None
+
+
+def test_public_names() -> None:
+    for name in auditstream.__all__:
+        assert hasattr(auditstream, name), name
+    assert set(errors.__all__) <= set(auditstream.__all__) | {"ErrorCode"}
