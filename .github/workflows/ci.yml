@@ -14,8 +14,9 @@ concurrency:
 
 env:
   UV_VERSION: "0.13.12"
-  # The engine CLI that installs the capture SQL in the database tests.
-  AUDITSTREAM_ENGINE_VERSION: "0.2.5"
+  # The engine CLI that installs the capture SQL in the database tests. The Flask-Migrate test
+  # runs `init --migrations alembic`, which the CLI has since 0.2.7.
+  AUDITSTREAM_ENGINE_VERSION: "0.2.8"
 
 jobs:
   lint:
