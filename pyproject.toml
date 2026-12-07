@@ -23,6 +23,11 @@ classifiers = [
 ]
 dependencies = []
 
+[project.optional-dependencies]
+# 3.2 adds RawCursor, which the conformance runner uses. The sqlalchemy and flask extras are
+# declared by the phases that implement them: an extra that installs nothing is not published.
+psycopg = ["psycopg>=3.2"]
+
 [project.urls]
 Homepage = "https://auditstream.dev"
 Repository = "https://github.com/auditstream/auditstream-python"
@@ -30,7 +35,9 @@ Specification = "https://github.com/auditstream/auditstream/tree/main/spec"
 
 [dependency-groups]
 dev = [
+  "hypothesis>=6.100",
   "mypy>=1.13",
+  "psycopg[binary,pool]>=3.2",
   "pytest>=8.3",
   "ruff>=0.8",
 ]
@@ -48,13 +55,18 @@ include = ["src/auditstream", "tests", "README.md", "LICENSE"]
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
-addopts = ["-ra", "--strict-markers", "--strict-config"]
+# importlib: test modules of the same name live in tests/unit and tests/integration.
+addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
+# The repository root, so that tests import their shared code as `tests.support`.
+pythonpath = ["."]
 xfail_strict = true
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-src = ["src", "tests"]
+src = ["src", "."]
+# Template-string tests use Python 3.14 syntax; tests/conftest.py collects them on 3.14 only.
+per-file-target-version = { "*_py314.py" = "py314" }
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "PT", "PL"]

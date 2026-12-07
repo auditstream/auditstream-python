@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  UV_VERSION: "0.13.12"
+  # The engine CLI that installs the capture SQL in the database tests.
+  AUDITSTREAM_ENGINE_VERSION: "0.2.5"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: pipx install "uv==$UV_VERSION"
+      - run: uv sync --locked --all-extras --group dev --python 3.14
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync mypy --strict src
+
+  unit:
+    name: unit (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    # Python 3.15 is allowed to fail until gevent and psycopg2 ship wheels for it; it becomes
+    # required then.
+    continue-on-error: ${{ matrix.python == '3.15' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: pipx install "uv==$UV_VERSION"
+      - run: uv sync --locked --all-extras --group dev --python "${{ matrix.python }}"
+      - run: uv run --no-sync python -m pytest tests/unit
+
+  database:
+    name: database (PostgreSQL ${{ matrix.pg }}, ${{ matrix.pooler }}, Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.14"]
+        pg: ["15", "16", "17", "18", "19"]
+        pooler: ["none", "pgbouncer"]
+        include:
+          - python: "3.11"
+            pg: "15"
+            pooler: "none"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: pipx install "uv==$UV_VERSION"
+      - run: uv sync --locked --all-extras --group dev --python "${{ matrix.python }}"
+      - name: Fetch the specification that conformance.json pins
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          asset="$(jq -r .asset conformance.json)"
+          gh release download "$(jq -r .tag conformance.json)" \
+            --repo "$(jq -r .repository conformance.json)" --pattern "$asset" --dir "$RUNNER_TEMP"
+          echo "$(jq -r .tarballSha256 conformance.json)  $RUNNER_TEMP/$asset" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP"
+          # The tests check every fixture file against its hash in conformance.json.
+          echo "AUDITSTREAM_SPEC_DIR=$RUNNER_TEMP/spec" >>"$GITHUB_ENV"
+      - name: Install the engine CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          name=auditstream-x86_64-unknown-linux-gnu
+          cd "$RUNNER_TEMP"
+          gh release download "auditstream-v$AUDITSTREAM_ENGINE_VERSION" --repo auditstream/auditstream \
+            --pattern "$name.tar.xz" --pattern "$name.tar.xz.sha256"
+          # Integrity of the download only: the .sha256 comes from the same release. The CLI is
+          # pinned by its version, which the next line checks.
+          sha256sum -c "$name.tar.xz.sha256"
+          tar -xJf "$name.tar.xz"
+          "$RUNNER_TEMP/$name/auditstream" --version | grep -qx "auditstream $AUDITSTREAM_ENGINE_VERSION"
+          echo "AUDITSTREAM_ENGINE_BIN=$RUNNER_TEMP/$name/auditstream" >>"$GITHUB_ENV"
+      - run: scripts/ci/postgresql.sh "${{ matrix.pg }}" "${{ matrix.pooler }}"
+      - run: uv run --no-sync python -m pytest tests/conformance tests/integration
+      - name: No tagged statement prepared on the server
+        if: always()
+        run: uv run --no-sync python scripts/ci/check_prepared.py "$POSTGRESQL_LOG"
+
+  wheel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: pipx install "uv==$UV_VERSION"
+      - run: uv build --out-dir "$RUNNER_TEMP/dist"
+      - name: Install the bare wheel in a clean venv, without any extra
+        run: |
+          set -euo pipefail
+          wheel="$(ls "$RUNNER_TEMP"/dist/*.whl)"
+          for python in 3.11 3.14; do
+            venv="$RUNNER_TEMP/venv-$python"
+            uv venv "$venv" --python "$python"
+            # The core has no dependencies (DESIGN.md 1.1): no extra here, and psycopg must not
+            # be importable, so that a stray driver import in the core fails this job.
+            uv pip install --python "$venv/bin/python" "auditstream @ file://$wheel" pytest
+            "$venv/bin/python" -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('psycopg') is not None)"
+            (cd / && "$venv/bin/python" -c "import auditstream; assert '/site-packages/' in auditstream.__file__")
+          done
+      # The smoke tests of tests/smoke, run from a copy outside the tree, are added as a step of
+      # their own by item 305-9, with no condition on the directory.
