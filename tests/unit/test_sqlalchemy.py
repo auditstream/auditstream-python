@@ -91,4 +91,4 @@ def test_without_sqlalchemy_the_import_error_names_the_extra() -> None:
     out = subprocess.run(
         [sys.executable, "-c", blocked], capture_output=True, text=True, check=True
     ).stdout
-    assert "pip install 'auditstream[sqlalchemy]'" in out
+    assert "pip install 'auditstream-sdk[sqlalchemy]'" in out

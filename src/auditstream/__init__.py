@@ -34,7 +34,7 @@ from auditstream.errors import (
 )
 
 try:
-    __version__ = version("auditstream")
+    __version__ = version("auditstream-sdk")
 except PackageNotFoundError:  # pragma: no cover - only when running from a bare source tree
     __version__ = "0.0.0"
 

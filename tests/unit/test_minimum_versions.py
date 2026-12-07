@@ -20,7 +20,7 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 
 
 def _floor(extra: str) -> Version:
-    for line in requires("auditstream") or []:
+    for line in requires("auditstream-sdk") or []:
         req = Requirement(line)
         if req.name == extra and req.marker is not None and req.marker.evaluate({"extra": extra}):
             floors = [Version(s.version) for s in req.specifier if s.operator == ">="]

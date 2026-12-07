@@ -218,7 +218,7 @@ jobs:
             # Then the extras the wheel declares, as the local gate installs them: the smoke tests
             # import `auditstream.flask`, which needs the `flask` extra.
             extras="$("$venv/bin/python" -c "import importlib.metadata as m; print(','.join(m.metadata('auditstream').get_all('Provides-Extra') or []))")"
-            uv pip install --python "$venv/bin/python" "auditstream[$extras] @ file://$wheel"
+            uv pip install --python "$venv/bin/python" "auditstream-sdk[$extras] @ file://$wheel"
           done
       - name: Smoke tests on the installed wheel, from a copy outside the tree
         run: |

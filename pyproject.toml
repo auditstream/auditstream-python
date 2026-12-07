@@ -1,5 +1,5 @@
 [project]
-name = "auditstream"
+name = "auditstream-sdk"
 version = "0.1.0"
 description = "Python SDK for Auditstream, the audit trail engine for PostgreSQL"
 readme = "README.md"

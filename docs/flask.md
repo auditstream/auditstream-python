@@ -9,7 +9,7 @@ its actor (see [docs/sqlalchemy.md](sqlalchemy.md)). A runnable example is in
 ## Install
 
 ```sh
-pip install "auditstream[flask,sqlalchemy,psycopg]" Flask-SQLAlchemy
+pip install "auditstream-sdk[flask,sqlalchemy,psycopg]" Flask-SQLAlchemy
 ```
 
 Flask 3.0 or newer. Use psycopg 3 or psycopg2, directly or through Flask-SQLAlchemy.

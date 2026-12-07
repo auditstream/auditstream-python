@@ -116,7 +116,7 @@ def test_the_wheel_job_runs_the_smoke_tests_with_the_extras_installed() -> None:
     # `auditstream.flask`, so the wheel's extras are installed before them, as the local gate does.
     wheel = _jobs(CI.read_text(encoding="utf-8"))["wheel"]
     bare = wheel.index("find_spec('psycopg') is not None")
-    extras = wheel.index('"auditstream[$extras] @ file://$wheel"')
+    extras = wheel.index('"auditstream-sdk[$extras] @ file://$wheel"')
     smoke = wheel.index("name: Smoke tests on the installed wheel")
     assert "get_all('Provides-Extra')" in wheel
     assert bare < extras < smoke

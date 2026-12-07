@@ -11,7 +11,7 @@ from packaging.requirements import Requirement
 
 
 def _extra_requirement(name: str) -> Requirement:
-    for line in requires("auditstream") or []:
+    for line in requires("auditstream-sdk") or []:
         req = Requirement(line)
         if req.name == name and req.marker is not None and req.marker.evaluate({"extra": name}):
             return req

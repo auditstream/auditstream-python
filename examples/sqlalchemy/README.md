@@ -34,7 +34,7 @@ and Python 3.11 or newer.
    `psycopg2-binary`).
 
    ```sh
-   pip install "auditstream[sqlalchemy,psycopg]"
+   pip install "auditstream-sdk[sqlalchemy,psycopg]"
    export DATABASE_URL="postgresql://app_user@localhost/shop"
    python app.py
    ```

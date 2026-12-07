@@ -30,7 +30,7 @@ and Python 3.11 or newer.
    psycopg2 (install `psycopg2-binary`).
 
    ```sh
-   pip install "auditstream[flask,sqlalchemy,psycopg]" Flask-SQLAlchemy
+   pip install "auditstream-sdk[flask,sqlalchemy,psycopg]" Flask-SQLAlchemy
    export DATABASE_URL="postgresql://app_user@localhost/shop"
    python app.py
    ```

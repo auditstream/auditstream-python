@@ -1,11 +1,12 @@
 # Changelog
 
-Notable changes to the `auditstream` package. It follows [Semantic Versioning](https://semver.org/):
-until 1.0, a minor version may change the API.
+Notable changes to the `auditstream-sdk` package, imported as `auditstream`. It follows
+[Semantic Versioning](https://semver.org/): until 1.0, a minor version may change the API.
 
 ## 0.1.0
 
-The first release. It targets the
+The first release. The distribution is `auditstream-sdk`: PyPI does not accept `auditstream`,
+too close to the unrelated `audit-stream`. The import is `auditstream`. It targets the
 [Auditstream specification 0.2.1](https://github.com/auditstream/auditstream/tree/spec-v0.2.1/spec)
 and passes its conformance suite, active-scope cases included.
 
