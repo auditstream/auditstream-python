@@ -59,6 +59,19 @@ def instrument_engine(engine: Engine) -> Engine:
     """Audit every connection of `engine` and return it; idempotent. Raises
     `UnsupportedDriverError` for a dialect other than `postgresql+psycopg` and
     `postgresql+psycopg2`, and for async engines."""
+    _check_engine(engine)
+    listener = _listener(engine.dialect.driver)
+    # Read on the pool, not with `event.contains(engine, ...)`: that misses an engine made by
+    # `execution_options()`, which shares the pool, and the pool `dispose()` puts in its place.
+    if listener not in engine.pool.dispatch.checkout:
+        # First among the connect listeners: what the dialect sends on connect is audited too.
+        event.listen(engine, "connect", listener, insert=True)
+        event.listen(engine, "checkout", listener)
+    return engine
+
+
+def _check_engine(engine: Engine) -> None:
+    """Raise as `instrument_engine` does for an engine it cannot audit; registers nothing."""
     if hasattr(engine, "sync_engine"):
         raise UnsupportedDriverError(
             "async engines are not supported: use a synchronous engine on "
@@ -72,11 +85,3 @@ def instrument_engine(engine: Engine) -> Engine:
             f"{dialect.name}+{dialect.driver}{' (async)' if dialect.is_async else ''} is not "
             "supported: use postgresql+psycopg or postgresql+psycopg2"
         )
-    listener = _listener(dialect.driver)
-    # Read on the pool, not with `event.contains(engine, ...)`: that misses an engine made by
-    # `execution_options()`, which shares the pool, and the pool `dispose()` puts in its place.
-    if listener not in engine.pool.dispatch.checkout:
-        # First among the connect listeners: what the dialect sends on connect is audited too.
-        event.listen(engine, "connect", listener, insert=True)
-        event.listen(engine, "checkout", listener)
-    return engine

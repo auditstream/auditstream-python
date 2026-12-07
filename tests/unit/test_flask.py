@@ -568,6 +568,29 @@ def test_sqlalchemy_engines_on_another_driver_are_refused() -> None:
     assert "auditstream" not in app.extensions
 
 
+# S-094: every engine is checked before any is instrumented, so a refused app keeps none.
+
+
+def test_a_bind_on_another_dialect_instruments_no_engine() -> None:
+    from sqlalchemy import event  # noqa: PLC0415
+
+    from auditstream.sqlalchemy import _listener  # noqa: PLC0415
+
+    app, db = sqlalchemy_app()
+    app.config["SQLALCHEMY_BINDS"] = {"reports": "postgresql+psycopg://", "cache": "sqlite://"}
+    db.init_app(app)
+    with pytest.raises(UnsupportedDriverError, match="sqlite"):
+        Auditstream(app, actor=header_actor, sqlalchemy=db)
+    assert "auditstream" not in app.extensions
+    listener = _listener("psycopg")
+    with app.app_context():
+        engines = db.engines
+        assert set(engines) == {None, "reports", "cache"}
+        for engine in engines.values():
+            assert not event.contains(engine, "connect", listener)
+            assert not event.contains(engine, "checkout", listener)
+
+
 # F-036 (audit proof): a copy of a hand-pushed request context, made with Flask's public
 # `copy_current_request_context`, shares the request object with the context it copies.
 
