@@ -40,7 +40,6 @@ not supported under gunicorn's gevent worker, where asgiref hangs or fails.
 
 from __future__ import annotations
 
-import contextlib
 import contextvars
 import functools
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -72,7 +71,6 @@ F = TypeVar("F", bound=Callable[..., Any])
 _EXTENSION: Final = "auditstream"
 _TOKEN: Final = "_auditstream_token"
 
-_EXEMPT: Final = "_auditstream_exempt"
 _PENDING: Final = object()
 
 # In the context the middleware made for a request: `_PENDING`, then the request object that
@@ -246,13 +244,15 @@ class Auditstream:
             app.register_error_handler(ActorRequiredError, _unauthorized)
 
     def exempt(self, view: F) -> F:
-        """Decorator: `view` runs without an actor even when `required` is set. The mark is an
-        attribute that `functools.wraps` copies, so decorators applied above it keep it."""
+        """Decorator: `view` runs without an actor even when `required` is set.
+
+        The exemption covers this very function, on the apps of this extension only, and no
+        function made from it: put `@ext.exempt` right under the route decorator and every
+        other decorator below it (with `add_url_rule`, `view_func=ext.exempt(decorated)`). A
+        decorator above it registers another function, which is not exempt, so the endpoint
+        answers 401 without an actor: it fails closed, on the first request. An endpoint built
+        from an exempt view (`admin_only(health)`) is never exempt by accident."""
         self._exempt.add(view)
-        # The mark names the extensions that exempt the view (by their set of exempt views), so
-        # an exemption by one extension never exempts the view on another one's app.
-        with contextlib.suppress(AttributeError, TypeError):
-            setattr(view, _EXEMPT, (*getattr(view, _EXEMPT, ()), self._exempt))
         return view
 
 
@@ -292,9 +292,9 @@ def _is_exempt(app: Flask, settings: _Settings) -> bool:
         return False
     if view is settings.static_view or _is_blueprint_static(view):
         return True
-    return view in settings.exempt or any(
-        mark is settings.exempt for mark in getattr(view, _EXEMPT, ())
-    )
+    # By identity: a function made from an exempt view (`functools.wraps` copies attributes)
+    # is not exempt.
+    return view in settings.exempt
 
 
 def _is_blueprint_static(view: Callable[..., Any]) -> bool:
