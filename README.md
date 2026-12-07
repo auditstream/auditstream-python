@@ -116,6 +116,12 @@ identifier as a string (`"0.93"`, `"9007199254740993"`). `true` and `false` are 
 stay as they are. Unknown keys are written after the known ones, sorted by UTF-16 code units,
 and the keys of nested objects too, so equal actors always get the same tag.
 
+`__proto__`, `constructor` and `prototype` are valid keys, in `extra` and in nested objects, as
+`spec/actor.md` allows any key without NUL. But the TypeScript SDK refuses them, at any depth,
+to guard JavaScript objects against prototype pollution: it does not encode them and reads a tag
+holding one as invalid. So a TypeScript service cannot read a tag that Python wrote with one of
+these keys; avoid them where both SDKs read the same tags.
+
 The canonical JSON of the actor and its context must fit in 512 UTF-8 bytes. An actor,
 `onBehalfOf` or context that cannot fit on its own (a string over 510 characters, a value nested
 too deep to fit, an object with too many keys) raises `PayloadTooLargeError` as soon as

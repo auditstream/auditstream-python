@@ -720,6 +720,50 @@ def test_readme_states_the_numbers_rule_for_unknown_keys() -> None:
     assert "README.md#numbers-in-unknown-keys" in FLASK_DOCS
 
 
+# Keys named after JavaScript prototype properties (S-015)
+
+PROTOTYPE_KEYS = ["__proto__", "constructor", "prototype"]
+
+
+@pytest.mark.parametrize("key", PROTOTYPE_KEYS)
+def test_prototype_named_keys_round_trip(key: str) -> None:
+    # S-015: spec/actor.md ("Forward compatibility and unknown keys") permits any key without
+    # U+0000. The TypeScript SDK refuses these three against prototype pollution, a JavaScript
+    # concern; the Python SDK follows the spec and keeps them, at every depth.
+    principal = Principal("user", "usr_1", extra={key: "p"})
+    actor = Actor.ai_agent("agent_1", on_behalf_of=principal, extra={key: {key: [1, "x"]}})
+    context = Context(request_id="r", extra={key: "c"})
+    encoded = encode(actor, context)
+    text = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8")
+    payload = json.loads(text)
+    assert payload[key] == {key: [1, "x"]}
+    assert payload["onBehalfOf"][key] == "p"
+    assert payload["context"][key] == "c"
+    scope = Scope.from_payload(payload)
+    assert scope.actor == actor
+    assert scope.context == context
+    assert scope.encoded == encoded
+    decoded = decode_sql("SELECT 1 " + scope.comment)
+    assert decoded.actor is not None
+    assert decoded.actor[key] == {key: [1, "x"]}
+    assert decoded.context == {"requestId": "r", key: "c"}
+
+
+def test_the_value_rules_page_names_the_prototype_keys() -> None:
+    # S-015: the page of the value rules of `extra` says the three keys are valid and that the
+    # TypeScript SDK refuses them, so such a tag cannot be read there.
+    section = flat(README.split("\n### Numbers in unknown keys\n", 1)[1].split("\n#", 1)[0])
+    for key in PROTOTYPE_KEYS:
+        assert f"`{key}`" in section, key
+    for words in (
+        "valid keys",
+        "`spec/actor.md`",
+        "the TypeScript SDK refuses",
+        "cannot read",
+    ):
+        assert words in section, words
+
+
 def flat(text: str) -> str:
     return " ".join(text.split())
 
