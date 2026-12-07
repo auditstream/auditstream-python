@@ -17,6 +17,7 @@ from flask import (
     Flask,
     Request,
     copy_current_request_context,
+    current_app,
     g,
     request,
     send_file,
@@ -497,6 +498,29 @@ def test_the_hook_run_twice_by_hand_still_resets_on_teardown() -> None:
         app.preprocess_request()
         app.preprocess_request()
         assert current_id() == "mallory"
+    assert audit.current() is None
+
+
+def test_a_second_hook_without_an_actor_clears_the_middleware_scope() -> None:
+    # S-092: on the middleware path, as by hand, a hook run again whose resolver now finds no
+    # actor leaves no scope; the earlier actor must not stay.
+    gone = False
+
+    def actor(req: Request) -> dict[str, str] | None:
+        return None if gone else header_actor(req)
+
+    app, _ = make_app(actor=actor)
+
+    @app.get("/logout")
+    def logout() -> dict[str, Any]:
+        nonlocal gone
+        before = current_id()
+        gone = True
+        current_app.preprocess_request()
+        return {"ids": [before, current_id()]}
+
+    client = app.test_client()
+    assert client.get("/logout", headers=as_("alice")).json == {"ids": ["alice", None]}
     assert audit.current() is None
 
 
