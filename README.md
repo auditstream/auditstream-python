@@ -2,7 +2,9 @@
 
 Python SDK for [Auditstream](https://auditstream.dev), the audit trail engine for PostgreSQL.
 
-> **Status:** under development. Nothing is published to PyPI yet.
+> **Status:** 0.1, the first release. Until 1.0 the API may change between minor versions.
+> asyncpg, FastAPI and Django are planned; see the
+> [roadmap](https://auditstream.dev/docs/roadmap/#v04-python-sdk-and-siem-export).
 
 The SDK attributes every database write to the actor who made it. Inside an actor scope, each
 SQL statement carries the actor as a trailing sqlcommenter comment, as the
