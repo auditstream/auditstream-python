@@ -284,13 +284,20 @@ def instrument(conn: ConnT) -> ConnT:
     return conn
 
 
-def connect(*args: Any, **kwargs: Any) -> extensions.connection:
-    """`psycopg2.connect(...)` with `AuditConnection` as the `connection_factory`. A connection
-    class of your own is combined with it (`AuditConnection` first), so the cursor class your
-    class picks is audited; any other factory callable is instrumented."""
-    factory = kwargs.get("connection_factory") or AuditConnection
+def connect(
+    dsn: str | None = None,
+    connection_factory: Any = None,
+    cursor_factory: Any = None,
+    **kwargs: Any,
+) -> extensions.connection:
+    """`psycopg2.connect(...)`, with psycopg2's signature, and `AuditConnection` as the
+    `connection_factory`. A connection class of your own, by position or by keyword, is combined
+    with it (`AuditConnection` first), so the cursor class your class picks is audited; any other
+    factory callable is instrumented."""
+    factory = connection_factory or AuditConnection
     if isinstance(factory, type) and issubclass(factory, extensions.connection):
         factory = _audited_connection(cast(Any, factory))
-    kwargs["connection_factory"] = factory
-    conn: extensions.connection = psycopg2.connect(*args, **kwargs)
+    conn: extensions.connection = psycopg2.connect(
+        dsn, connection_factory=factory, cursor_factory=cursor_factory, **kwargs
+    )
     return instrument(conn)

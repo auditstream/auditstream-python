@@ -214,6 +214,23 @@ def test_connections_keep_their_own_cursor_class(database: Database, name: str, 
         conn.close()
 
 
+def test_connect_takes_the_factory_positionally(database: Database) -> None:
+    """S-049: `connect` has psycopg2's signature, `connect(dsn, connection_factory, ...)`."""
+    conn: Any = connect(database.dsn, extras.RealDictConnection)
+    run = str(uuid.uuid4())
+    try:
+        assert isinstance(conn, extras.RealDictConnection)
+        assert isinstance(conn, AuditConnection)
+        with audit.scope(ALICE):
+            cur = conn.cursor()
+            cur.execute(INSERT + " RETURNING writer", (run, "alice"))
+        assert isinstance(cur, AuditCursor)
+        assert cur.fetchone() == {"writer": "alice"}
+        assert recorded(conn) == ["alice"]
+    finally:
+        conn.close()
+
+
 TAG_B = retag_sql("", Scope.build({"type": "user", "id": "bob"})).strip()
 #: Parameter values that look like a tag, or like the end of a literal or comment.
 BAIT = [
