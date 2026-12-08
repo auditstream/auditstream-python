@@ -158,21 +158,26 @@ def reset(root: Path) -> None:
             conn.execute("SELECT pg_advisory_unlock(%s)", (RESET_LOCK,))
 
 
-def changes(conn: psycopg.Connection[Any]) -> list[tuple[Any, Any, Any]]:
+def rows(conn: Any, query: str, params: Any = None) -> list[tuple[Any, ...]]:
+    """The rows of `query` on a psycopg 3 or a psycopg2 connection, as tuples."""
+    cur = conn.cursor()
+    cur.execute(query, params)
+    return [tuple(row.values() if isinstance(row, dict) else row) for row in cur.fetchall()]
+
+
+def changes(conn: Any) -> list[tuple[Any, Any, Any]]:
     """`(actor, context, actor_source)` of the rows of the current transaction, in order."""
-    rows = conn.execute(
+    return rows(
+        conn,
         "SELECT actor, context, actor_source FROM auditstream.changes"
-        " WHERE xact_id = pg_current_xact_id() ORDER BY id"
-    ).fetchall()
-    return [(row[0], row[1], row[2]) for row in rows]
+        " WHERE xact_id = pg_current_xact_id() ORDER BY id",
+    )
 
 
-def sent_queries(conn: psycopg.Connection[Any]) -> list[str]:
+def sent_queries(conn: Any) -> list[str]:
     """The texts the server received for writes of the current transaction, in order."""
-    rows = conn.execute(
-        "SELECT query FROM sent_query WHERE xact_id = pg_current_xact_id() ORDER BY id"
-    ).fetchall()
-    return [row[0] for row in rows]
+    query = "SELECT query FROM sent_query WHERE xact_id = pg_current_xact_id() ORDER BY id"
+    return [row[0] for row in rows(conn, query)]
 
 
 def actor_json(actor: dict[str, Any]) -> str:
@@ -180,22 +185,21 @@ def actor_json(actor: dict[str, Any]) -> str:
     return json.dumps(actor, separators=(",", ":"))
 
 
-def misattributed(
-    conn: psycopg.Connection[Any], run: str, expected: int, actor_of: Callable[[str], Any]
-) -> list[str]:
+def misattributed(conn: Any, run: str, expected: int, actor_of: Callable[[str], Any]) -> list[str]:
     """What is wrong with the `note` rows of `run` (DESIGN 7), as messages; empty when right.
 
     Every change must carry the whole actor `actor_of(writer)` of the `writer` its statement
     wrote: `writer` NULL means no scope, so the actor must be NULL too, and any other actor, or
     a NULL actor where one was expected, is wrong. The number of changes must be `expected`.
     """
-    rows = conn.execute(
+    found = rows(
+        conn,
         "SELECT after->>'writer', actor, actor_source FROM auditstream.changes"
         " WHERE table_name = 'note' AND after->>'run' = %s ORDER BY id",
         (run,),
-    ).fetchall()
-    problems = [] if len(rows) == expected else [f"{len(rows)} rows for {run}, not {expected}"]
-    for writer, actor, source in rows:
+    )
+    problems = [] if len(found) == expected else [f"{len(found)} rows for {run}, not {expected}"]
+    for writer, actor, source in found:
         want = None if writer is None else actor_of(writer)
         if actor != want or source != (None if writer is None else "comment"):
             problems.append(f"writer {writer!r} recorded as {actor!r} ({source})")

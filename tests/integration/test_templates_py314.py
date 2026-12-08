@@ -146,3 +146,30 @@ def test_stream_and_copy_take_templates(database: Database) -> None:
             assert decode_sql(sent).actor == ALICE
         assert db.changes(conn)[0][0] == ALICE
         conn.rollback()
+
+
+def test_psycopg2_refuses_a_template_inside_a_scope(database: Database) -> None:
+    """DESIGN 3.3: psycopg2 cannot run a template. Inside a scope that raises
+    `UnsupportedQueryError` and sends nothing; outside a scope psycopg2's own error stays."""
+    import io  # noqa: PLC0415
+
+    from auditstream import UnsupportedQueryError  # noqa: PLC0415
+    from auditstream.psycopg2 import connect  # noqa: PLC0415
+
+    conn = connect(database.dsn)
+    try:
+        cur = conn.cursor()
+        query: Any = plain(str(uuid.uuid4()))
+        with audit.scope(ALICE):
+            with pytest.raises(UnsupportedQueryError, match=r"psycopg 3\.3"):
+                cur.execute(query)
+            with pytest.raises(UnsupportedQueryError):
+                cur.executemany(query, [])
+            with pytest.raises(UnsupportedQueryError):
+                cur.copy_expert(t"COPY note (run) FROM STDIN", io.StringIO(""))
+        assert db.sent_queries(conn) == []
+        with pytest.raises(TypeError) as raised:
+            cur.execute(query)
+        assert not isinstance(raised.value, UnsupportedQueryError)
+    finally:
+        conn.close()

@@ -94,3 +94,25 @@ def test_without_the_hook_a_template_inside_a_scope_raises_and_sends_nothing(
     # Outside a scope the template goes to psycopg untouched, which fails on its own.
     with pytest.raises(psycopg.Error):
         cur.execute(t"SELECT {1}")
+
+
+def test_psycopg2_refuses_a_template_inside_a_scope_without_a_server() -> None:
+    """DESIGN 3.3 and 7: inside a scope `UnsupportedQueryError`, before anything is sent;
+    outside a scope psycopg2's own error. The connection object never connected."""
+    import io  # noqa: PLC0415
+
+    from psycopg2 import extensions  # noqa: PLC0415
+
+    from auditstream.psycopg2 import AuditCursor  # noqa: PLC0415
+
+    cur = AuditCursor(extensions.connection.__new__(extensions.connection))
+    with audit.scope({"type": "user", "id": "alice"}):
+        with pytest.raises(UnsupportedQueryError, match=r"psycopg 3\.3"):
+            cur.execute(t"SELECT {1}")
+        with pytest.raises(UnsupportedQueryError):
+            cur.executemany(t"SELECT 1", [])
+        with pytest.raises(UnsupportedQueryError):
+            cur.copy_expert(t"COPY note FROM STDIN", io.StringIO(""))
+    with pytest.raises(TypeError, match="must be a string") as raised:
+        cur.execute(t"SELECT {1}")
+    assert not isinstance(raised.value, UnsupportedQueryError)

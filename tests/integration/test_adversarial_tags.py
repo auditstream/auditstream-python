@@ -1,4 +1,5 @@
-"""Adversarial tags against PostgreSQL through psycopg 3 (DESIGN 7, GHSA-vfwq-mx7g-cqqh).
+"""Adversarial tags against PostgreSQL through psycopg 3 and psycopg2 (DESIGN 7,
+GHSA-vfwq-mx7g-cqqh).
 
 Inside scope A, whatever tag-like text a statement holds (a tag for B, B in a string, an
 identifier, a comment the reader skips, a malformed or duplicated key), the engine's reader
@@ -26,8 +27,9 @@ from hypothesis import strategies as st
 
 from auditstream import Scope, audit
 from auditstream.psycopg import AsyncAuditConnection, AuditConnection
-from tests.support import db
+from tests.support import db, drivers
 from tests.support.db import Database
+from tests.support.drivers import DRIVERS, PREPARED_TAGS
 
 ALICE = {"type": "user", "id": "alice"}
 BOB = {"type": "user", "id": "bob", "tenant": "t"}
@@ -38,10 +40,6 @@ A = f"/*{TAG_A}*/"
 DOUBLED_B = TAG_B.replace("'", "''")  # inside a standard string
 ESCAPED_B = TAG_B.replace("'", "\\'")  # inside E'…', or any string when the setting is off
 TRACEPARENT = "traceparent='00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'"
-PREPARED_TAGS = (
-    "SELECT count(*) FROM pg_prepared_statements"
-    " WHERE statement LIKE '%' || 'auditstream' || '=' || '%'"
-)
 SCS_OFF = "SET LOCAL standard_conforming_strings = off"
 # PostgreSQL 19 refuses the setting, so no statement is read with backslash escapes there; the
 # case then checks that refusal instead (a test never skips).
@@ -160,12 +158,12 @@ def sql_part(run: str, head: str, body: str, returning: str) -> str:
     )
 
 
-def returned_row(cur: psycopg.Cursor[Any] | psycopg.AsyncCursor[Any], row: Any) -> dict[str, Any]:
+def returned_row(cur: Any, row: Any) -> dict[str, Any]:
     names = [column.name for column in cur.description or ()]
     return dict(zip(names, row or (), strict=True))
 
 
-def recorded(conn: psycopg.Connection[Any]) -> list[Any]:
+def recorded(conn: Any) -> list[Any]:
     return [(actor, source) for actor, _, source in db.changes(conn)]
 
 
@@ -173,27 +171,30 @@ def test_tag_a_is_what_the_sdk_encodes() -> None:
     assert f"auditstream='{Scope.build(ALICE).encoded}'" == TAG_A
 
 
+@pytest.mark.parametrize("driver", DRIVERS)
 @pytest.mark.parametrize("name", CASES)
-def test_scope_wins_sync(database: Database, name: str) -> None:
+def test_scope_wins_sync(database: Database, name: str, driver: str) -> None:
     case = CASES[name]
     prefix = sql_part(str(uuid.uuid4()), case.head, case.body, case.returning)
     scs = not name.startswith("scs-off")
-    with AuditConnection.connect(database.dsn, prepare_threshold=0) as conn:
+    conn = drivers.connect(driver, database.dsn)
+    try:
         if not scs and database.pg_major >= SCS_OFF_REMOVED:
-            with pytest.raises(psycopg.errors.FeatureNotSupported):
-                conn.execute(SCS_OFF)
+            with pytest.raises(drivers.errors(driver).FeatureNotSupported):
+                drivers.run(conn, SCS_OFF)
             return
         if not scs:
-            conn.execute(SCS_OFF)
+            drivers.run(conn, SCS_OFF)
             assert conn.info.parameter_status("standard_conforming_strings") == "off"
         with audit.scope(ALICE):
-            cur = conn.execute(prefix + case.trailing)
+            cur = drivers.run(conn, prefix + case.trailing)
         row = returned_row(cur, cur.fetchone()) if case.returning else {}
         assert db.sent_queries(conn) in allowed(prefix, case)
         assert recorded(conn) == [(ALICE, "comment")]
         assert {key: row[key] for key in case.returned} == case.returned
-        assert conn.execute(PREPARED_TAGS).fetchone() == (0,)
-        conn.rollback()
+        assert db.rows(conn, PREPARED_TAGS) == [(0,)]
+    finally:
+        conn.close()
 
 
 @pytest.mark.parametrize("name", CASES)
@@ -313,9 +314,11 @@ def adversarial(draw: st.DrawFn, run: str) -> tuple[str, str, str, int]:
     return prefix, trailing, "".join(value for _, value in literals), b_may_stay
 
 
-def test_generated_statements_record_the_scope(database: Database) -> None:
+@pytest.mark.parametrize("driver", DRIVERS)
+def test_generated_statements_record_the_scope(database: Database, driver: str) -> None:
     run = str(uuid.uuid4())
-    with AuditConnection.connect(database.dsn, prepare_threshold=0) as conn:
+    conn = drivers.connect(driver, database.dsn)
+    try:
 
         @settings(
             max_examples=200,
@@ -327,7 +330,7 @@ def test_generated_statements_record_the_scope(database: Database) -> None:
             prefix, trailing, value, b_may_stay = statement
             try:
                 with audit.scope(ALICE):
-                    conn.execute(prefix + trailing)
+                    drivers.run(conn, prefix + trailing)
                 [sent] = db.sent_queries(conn)
                 assert sent.startswith(prefix)
                 # Unchanged is allowed when the final comment already carries A's tag
@@ -342,11 +345,11 @@ def test_generated_statements_record_the_scope(database: Database) -> None:
                 assert run_sent.count(TAG_B) <= b_may_stay
                 assert KEY + "'!!!'" not in run_sent
                 assert recorded(conn) == [(ALICE, "comment")]
-                assert conn.execute("SELECT body FROM note WHERE run = %s", (run,)).fetchall() == [
-                    (value,)
-                ]
-                assert conn.execute(PREPARED_TAGS).fetchone() == (0,)
+                assert db.rows(conn, "SELECT body FROM note WHERE run = %s", (run,)) == [(value,)]
+                assert db.rows(conn, PREPARED_TAGS) == [(0,)]
             finally:
                 conn.rollback()
 
         send()
+    finally:
+        conn.close()

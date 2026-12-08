@@ -10,10 +10,12 @@ Each case is one test, `test_case[<file-stem>/<case-name>]` (DESIGN 2.6):
   case is one transaction on `AUDITSTREAM_TEST_DSN` (the server, or PgBouncer in transaction
   mode), rolled back at the end: seed `invoice` rows 1 to 3, set the case's settings, run its
   SQL as it is, and read what `auditstream.changes` recorded for that statement.
-- `active-scope.json` runs through the real psycopg 3 integration: an `AuditConnection` with
-  `prepare_threshold=0` and a `RawCursor` (the case SQL uses `$1` and `$2`), inside
-  `audit.scope(active_actor)` or no scope. The `sent_query` trigger gives the exact text the
-  server received.
+- `active-scope.json` runs through both real integrations, inside `audit.scope(active_actor)`
+  or no scope: psycopg 3 (`test_case`), an `AuditConnection` with `prepare_threshold=0` and a
+  `RawCursor` (the case SQL uses `$1` and `$2`); and psycopg2 (`test_active_scope_on_psycopg2`),
+  which has no server-side parameters, so `$1` and `$2` become `%s` and psycopg2 merges the
+  values into the text. The `sent_query` trigger gives the exact text the server received;
+  `may_send_unchanged` is checked against the text the driver sends without Auditstream.
 
 The `capture/*.json` files are the engine's layer ("Skipping inapplicable cases" in the
 conformance README): they are pinned and hash-checked by `test_fixtures.py`, and not run here.
@@ -25,9 +27,11 @@ import contextlib
 from typing import Any
 
 import psycopg
+import psycopg2.extensions
 import pytest
 from psycopg import RawCursor
 
+import auditstream.psycopg2
 from auditstream import (
     AuditstreamError,
     InvalidActorError,
@@ -39,6 +43,7 @@ from auditstream import (
 from auditstream.psycopg import AuditConnection
 from tests.support import db, spec
 from tests.support.db import Database
+from tests.support.drivers import PREPARED_TAGS
 from tests.support.tags import auditstream_keys, run_pairs
 
 ENCODE_ERRORS: dict[str, type[AuditstreamError]] = {
@@ -53,10 +58,6 @@ SEED = (
 )
 SET_LOCAL = "SELECT pg_catalog.set_config(%s, %s, true)"
 CURRENT_ACTOR_SETTING = "SELECT current_setting('auditstream.actor', true)"
-PREPARED_TAGS = (
-    "SELECT count(*) FROM pg_prepared_statements"
-    " WHERE statement LIKE '%' || 'auditstream' || '=' || '%'"
-)
 
 
 def run_encode(case: spec.Case, request: pytest.FixtureRequest) -> None:
@@ -74,15 +75,20 @@ def run_encode(case: spec.Case, request: pytest.FixtureRequest) -> None:
     assert scope.comment == expected["comment"]
 
 
-def seed(conn: psycopg.Connection[Any], sql: str) -> None:
-    """`invoice` rows 1 to 3, as the cases expect them; row 1 is left out for an INSERT of it."""
-    for statement in SEED:
-        conn.execute(statement, prepare=False)
+def seed(conn: Any, sql: str) -> None:
+    """`invoice` rows 1 to 3, as the cases expect them; row 1 is left out for an INSERT of it.
+    `conn` is a psycopg 3 connection (nothing prepared) or a psycopg2 one."""
+    statements = list(SEED)
     if sql.lstrip().upper().startswith("INSERT INTO INVOICE"):
-        conn.execute("DELETE FROM invoice WHERE id = 1", prepare=False)
+        statements.append("DELETE FROM invoice WHERE id = 1")
+    for statement in statements:
+        if isinstance(conn, psycopg.Connection):
+            conn.execute(statement, prepare=False)
+        else:
+            conn.cursor().execute(statement)
 
 
-def recorded_by(conn: psycopg.Connection[Any], before: int) -> list[tuple[Any, Any, Any]]:
+def recorded_by(conn: Any, before: int) -> list[tuple[Any, Any, Any]]:
     """`(actor, context, actor_source)` of the changes after the first `before` of the
     transaction: those the case statement wrote. It must have written at least one."""
     rows = db.changes(conn)[before:]
@@ -122,37 +128,47 @@ def run_reader(case: spec.Case, request: pytest.FixtureRequest) -> None:
             conn.rollback()
 
 
-def run_active_scope(case: spec.Case, request: pytest.FixtureRequest) -> None:
-    """ "Statements that already carry a tag", through the psycopg 3 integration."""
+def run_active_scope(
+    case: spec.Case, request: pytest.FixtureRequest, driver: str = "psycopg"
+) -> None:
+    """ "Statements that already carry a tag", through the psycopg 3 or psycopg2 integration."""
     database: Database = request.getfixturevalue("database")
     sql = case.input["sql"]
     actor = case.input["active_actor"]
     expected = case.expected
-    with AuditConnection.connect(
-        database.dsn, prepare_threshold=0, cursor_factory=RawCursor
-    ) as conn:
-        try:
-            seed(conn, sql)
-            before = len(db.changes(conn))
-            sent_before = len(db.sent_queries(conn))
-            scope = audit.scope(actor) if actor is not None else contextlib.nullcontext()
-            with scope, conn.cursor() as cur:
-                cur.execute(sql, ("paid", 1))
-            assert conn.execute(PREPARED_TAGS).fetchone() == (0,)
+    params = ("paid", 1)
+    conn: Any
+    if driver == "psycopg":
+        conn = AuditConnection.connect(database.dsn, prepare_threshold=0, cursor_factory=RawCursor)
+        query = plain = sql
+    else:
+        conn = auditstream.psycopg2.connect(database.dsn)
+        query = sql.replace("%", "%%").replace("$1", "%s").replace("$2", "%s")
+        # What psycopg2 sends without Auditstream: a cursor of its own class.
+        plain = psycopg2.extensions.cursor(conn).mogrify(query, params).decode()
+    try:
+        seed(conn, sql)
+        before = len(db.changes(conn))
+        sent_before = len(db.sent_queries(conn))
+        scope = audit.scope(actor) if actor is not None else contextlib.nullcontext()
+        with scope:
+            conn.cursor().execute(query, params)
+        assert db.rows(conn, PREPARED_TAGS) == [(0,)]
 
-            event = (expected["actor"], expected["actor_source"])
-            rows = recorded_by(conn, before)
-            assert [(a, s) for a, _, s in rows] == [event] * len(rows)
-            sent = db.sent_queries(conn)[sent_before:]
-            assert len(sent) == 1
-            text = sent[0]
-            assert auditstream_keys(text) == expected["auditstream_keys"]
-            pairs = run_pairs(text)
-            for kept in expected["kept_pairs"]:
-                assert kept in pairs
-            assert (text == sql) is expected["may_send_unchanged"]
-        finally:
-            conn.rollback()
+        event = (expected["actor"], expected["actor_source"])
+        rows = recorded_by(conn, before)
+        assert [(a, s) for a, _, s in rows] == [event] * len(rows)
+        sent = db.sent_queries(conn)[sent_before:]
+        assert len(sent) == 1
+        text = sent[0]
+        assert auditstream_keys(text) == expected["auditstream_keys"]
+        pairs = run_pairs(text)
+        for kept in expected["kept_pairs"]:
+            assert kept in pairs
+        assert (text == plain) is expected["may_send_unchanged"]
+    finally:
+        conn.rollback()
+        conn.close()
 
 
 RUNNERS = {
@@ -167,3 +183,9 @@ CASES = [param for stem in RUNNERS for param in spec.case_params(f"transport/{st
 @pytest.mark.parametrize("case", CASES)
 def test_case(case: spec.Case, request: pytest.FixtureRequest) -> None:
     RUNNERS[case.id.split("/", 1)[0]](case, request)
+
+
+@pytest.mark.parametrize("case", spec.case_params("transport/active-scope.json"))
+def test_active_scope_on_psycopg2(case: spec.Case, request: pytest.FixtureRequest) -> None:
+    """The active-scope cases through the psycopg2 integration (DESIGN 3.4, GHSA-vfwq)."""
+    run_active_scope(case, request, "psycopg2")
