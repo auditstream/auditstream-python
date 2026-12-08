@@ -9,7 +9,7 @@ from typing import Any
 
 import psycopg
 import pytest
-from psycopg import ClientCursor, Cursor, adapt, pq, sql
+from psycopg import ClientCursor, Cursor, RawCursor, adapt, pq, sql
 
 from auditstream import Scope, UnsupportedQueryError, audit
 from auditstream import psycopg as audit_psycopg
@@ -28,8 +28,8 @@ def offline_cursor(base: type[Any] = Cursor) -> Any:
 
 
 def converted(cur: Any, query: Any, scope: Scope | None) -> tuple[bytes, Any]:
-    with _template_call(cur, scope):
-        pgq = cur._convert_query(query)
+    with _template_call(cur, query, scope) as guarded:
+        pgq = cur._convert_query(guarded)
     return pgq.query, pgq.params
 
 
@@ -64,7 +64,7 @@ def test_outside_a_scope_the_text_is_unchanged_and_a_tag_blocks_preparation() ->
     cur = offline_cursor()
     cur.connection.prepare_threshold = 0
     tagged = retag_sql("SELECT 1", BOB)
-    with _template_call(cur, None):
+    with _template_call(cur, t"SELECT {1}", None):
         assert cur._convert_query(t"SELECT {1}").query == b"SELECT $1"
         assert cur.connection.prepare_threshold == 0
         assert cur._convert_query(t"{sql.SQL(tagged):q}").query.decode() == tagged
@@ -75,8 +75,32 @@ def test_outside_a_scope_the_text_is_unchanged_and_a_tag_blocks_preparation() ->
 def test_the_hook_applies_only_inside_the_call() -> None:
     cur = offline_cursor()
     assert cur._convert_query(t"SELECT {1}").query == b"SELECT $1"
-    with _template_call(offline_cursor(), ALICE):
+    other = offline_cursor()
+    with pytest.raises(UnsupportedQueryError), _template_call(other, t"SELECT {1}", ALICE):
         assert cur._convert_query(t"SELECT {1}").query == b"SELECT $1"  # another cursor
+
+
+@pytest.mark.parametrize("base", [Cursor, ClientCursor, RawCursor])
+def test_a_scoped_template_converted_without_the_hook_raises_before_it_is_sent(
+    base: type[Any],
+) -> None:
+    """F-027: psycopg converting the query of a scoped template call some other way than through
+    `_convert_query` (as its `copy` does) gets `UnsupportedQueryError`, never untagged text."""
+    cur = offline_cursor(base)
+    refused = pytest.raises(UnsupportedQueryError, match=r"psycopg 3\.3")
+    with _template_call(cur, t"SELECT {1}", ALICE, sends=False) as guarded, refused:
+        cur._query_cls(cur._tx).convert(guarded, None)
+
+
+def test_a_scoped_template_call_that_never_converted_raises() -> None:
+    """F-027: `_Pending` records whether `apply()` ran; a call that should have sent a statement
+    and did not convert it through the hook raises."""
+    with pytest.raises(UnsupportedQueryError), _template_call(offline_cursor(), t"{1}", ALICE):
+        pass
+    with _template_call(offline_cursor(), t"SELECT {1}", ALICE, sends=False):
+        pass  # an executemany over no parameters sends nothing
+    with _template_call(offline_cursor(), t"SELECT {1}", None):
+        pass  # outside a scope the template goes out as psycopg makes it
 
 
 def test_without_the_hook_a_template_inside_a_scope_raises_and_sends_nothing(

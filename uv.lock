@@ -128,8 +128,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "flask", marker = "extra == 'flask'", specifier = ">=3.0" },
-    { name = "psycopg", marker = "extra == 'psycopg'", specifier = ">=3.2" },
+    { name = "flask", marker = "extra == 'flask'", specifier = ">=3.0,<4" },
+    { name = "psycopg", marker = "extra == 'psycopg'", specifier = ">=3.2,<4" },
     { name = "sqlalchemy", marker = "extra == 'sqlalchemy'", specifier = ">=2.0.30" },
 ]
 provides-extras = ["psycopg", "sqlalchemy", "flask"]

@@ -30,8 +30,10 @@ Open a pool at startup, outside any scope: its worker tasks or threads keep the 
 opened in and run `configure` there for every later connection (worker threads inherit it with
 Python 3.14 `thread_inherit_context`).
 
-Template strings (Python 3.14, psycopg 3.3 or newer): psycopg converts the template as it would
-without Auditstream, and the SQL text that results is tagged; its parameters are sent unchanged.
+Template strings (Python 3.14, psycopg 3.3): psycopg converts the template as it would without
+Auditstream, and the SQL text that results is tagged; its parameters are sent unchanged. Inside a
+scope, a template that this conversion step did not tag raises `UnsupportedQueryError` before it
+is sent: with another psycopg minor, or one that converts it some other way.
 """
 
 from __future__ import annotations
@@ -96,10 +98,14 @@ else:
         return False
 
 
+# The psycopg minors whose `_convert_query` step the template tests run against.
+_TESTED_PSYCOPG = frozenset({(3, 3)})
+
+
 def _hook_available() -> bool:
-    """psycopg turns a template into SQL text in `_convert_query(query, params)` (3.3 or newer).
-    It is not public API: when it is missing or changed, a template inside a scope raises
-    `UnsupportedQueryError` rather than going out untagged."""
+    """psycopg 3.3 turns a template into SQL text in `_convert_query(query, params)`. It is not
+    public API: with another minor, or when it is missing or changed, a template inside a scope
+    raises `UnsupportedQueryError` rather than going out untagged."""
     if sys.version_info < (3, 14):
         return False
     try:
@@ -107,7 +113,7 @@ def _hook_available() -> bool:
     except ValueError:
         return False
     hook = getattr(Cursor, "_convert_query", None)
-    if (major, minor) < (3, 3) or hook is None:
+    if (major, minor) not in _TESTED_PSYCOPG or hook is None:
         return False
     return list(inspect.signature(hook).parameters) == ["self", "query", "params"]
 
@@ -179,14 +185,16 @@ def _no_prepare(conn: AnyConnection) -> Iterator[None]:
 
 
 class _Pending:
-    """A template call in progress on `cursor`: its converted text is tagged for `scope`."""
+    """A template call in progress on `cursor`: its converted text is tagged for `scope`.
+    `applied` records whether the conversion step ran `apply()`."""
 
-    __slots__ = ("cursor", "held", "scope")
+    __slots__ = ("applied", "cursor", "held", "scope")
 
     def __init__(self, cursor: AnyCursor, scope: Scope | None) -> None:
         self.cursor = cursor
         self.scope = scope
         self.held = False
+        self.applied = False
 
     def apply(self, pgq: PostgresQuery) -> None:
         encoding = self.cursor.connection.info.encoding
@@ -194,6 +202,7 @@ class _Pending:
         scs = _standard_conforming_strings(self.cursor)
         out = outgoing(text, self.scope, standard_conforming_strings=scs)
         pgq.query = out.text.encode(encoding, "surrogateescape")
+        self.applied = True
         if not out.may_prepare and not self.held:
             # The prepare decision follows the conversion inside the same psycopg call.
             _hold(self.cursor.connection)
@@ -202,35 +211,72 @@ class _Pending:
 
 _pending: ContextVar[_Pending | None] = ContextVar("auditstream_pending_template", default=None)
 
+_UNTAGGED = (
+    "psycopg converted a template string query without the conversion step that tags it, so it "
+    "was not sent; Auditstream supports templates with psycopg 3.3. Pass the query as str or "
+    "sql.SQL"
+)
+
+
+class _Guarded(sql.Composable):
+    """A template inside a scope, as psycopg receives it. Only the audited `_convert_query` of
+    the pending call unwraps it; psycopg converting it any other way gets this error before
+    anything is sent, never the template's text untagged."""
+
+    def __init__(self, template: Query, pending: _Pending) -> None:
+        super().__init__(template)
+        self.pending = pending
+
+    def as_bytes(self, context: Any = None) -> bytes:
+        raise UnsupportedQueryError(_UNTAGGED)
+
 
 def _require_hook(scope: Scope | None) -> None:
     if scope is not None and not _TEMPLATE_HOOK:
         raise UnsupportedQueryError(
-            "a template string query needs psycopg 3.3 or newer with its query conversion "
-            "step, which this psycopg does not have; pass the query as str or sql.SQL"
+            "a template string query needs psycopg 3.3 with its query conversion step, which "
+            "this psycopg does not have; pass the query as str or sql.SQL"
         )
 
 
 @contextmanager
-def _template_call(cur: AnyCursor, scope: Scope | None) -> Iterator[None]:
+def _template_call(
+    cur: AnyCursor, query: Query, scope: Scope | None, *, sends: bool = True
+) -> Iterator[Any]:
+    """Yields the query to hand to psycopg. Inside a scope it is `_Guarded`; when psycopg
+    returns from a call that `sends` a statement and the conversion step never ran, it raises
+    too, rather than let that pass silently."""
     _require_hook(scope)
     if not _TEMPLATE_HOOK:
-        yield
+        yield query
         return
     pending = _Pending(cur, scope)
     token = _pending.set(pending)
     try:
-        yield
+        yield query if scope is None else _Guarded(query, pending)
     finally:
         _pending.reset(token)
         if pending.held:
             _release(cur.connection)
+    if scope is not None and sends and not pending.applied:
+        raise UnsupportedQueryError(_UNTAGGED)
 
 
-def _convert_hook(cur: AnyCursor, pgq: PostgresQuery) -> PostgresQuery:
+def _unguard(pending: _Pending | None, value: Any) -> Any:
+    if isinstance(value, _Guarded) and value.pending is pending:
+        return value._obj
+    return value
+
+
+def _convert_hook(cur: AnyCursor, convert: Any, args: Any, kwargs: Any) -> PostgresQuery:
+    """psycopg's conversion step, called with what psycopg passed, whatever its signature."""
     pending = _pending.get()
-    if pending is not None and pending.cursor is cur:
-        pending.apply(pgq)
+    if pending is None or pending.cursor is not cur:
+        return cast("PostgresQuery", convert(*args, **kwargs))
+    args = [_unguard(pending, arg) for arg in args]
+    kwargs = {key: _unguard(pending, arg) for key, arg in kwargs.items()}
+    pgq = cast("PostgresQuery", convert(*args, **kwargs))
+    pending.apply(pgq)
     return pgq
 
 
@@ -261,8 +307,8 @@ class AuditCursorMixin(Cursor[Row]):
         scope = _current.get()
         run = cast(Any, super().execute)
         if _is_template(query):
-            with _template_call(self, scope):
-                run(query, params, prepare=False if scope else prepare, binary=binary)
+            with _template_call(self, query, scope) as guarded:
+                run(guarded, params, prepare=False if scope else prepare, binary=binary)
             return self
         text, may_prepare = _sql_text(self, query, scope)
         run(text, params, prepare=prepare if may_prepare else False, binary=binary)
@@ -273,8 +319,9 @@ class AuditCursorMixin(Cursor[Row]):
     ) -> None:
         scope = _current.get()
         if _is_template(query):
-            with _template_call(self, scope):
-                return super().executemany(query, params_seq, returning=returning)
+            # An empty params_seq sends nothing: only an unguarded conversion raises.
+            with _template_call(self, query, scope, sends=False) as guarded:
+                return super().executemany(guarded, params_seq, returning=returning)
         text, may_prepare = _sql_text(self, query, scope)
         if may_prepare:
             return super().executemany(text, params_seq, returning=returning)
@@ -302,8 +349,8 @@ class AuditCursorMixin(Cursor[Row]):
     def _stream_template(
         self, query: Query, params: Params | None, scope: Scope, binary: bool | None, size: int
     ) -> Iterator[Row]:
-        rows = super().stream(query, params, binary=binary, size=size)
-        with _template_call(self, scope):
+        with _template_call(self, query, scope) as guarded:
+            rows = super().stream(guarded, params, binary=binary, size=size)
             first = next(rows, _END)  # psycopg sends the query on the first step
         if first is not _END:
             yield cast(Row, first)
@@ -320,8 +367,11 @@ class AuditCursorMixin(Cursor[Row]):
         statement, _ = _sql_text(self, statement, scope)
         return super().copy(statement, params, writer=writer)
 
-    def _convert_query(self, query: Query, params: Params | None = None) -> PostgresQuery:
-        return _convert_hook(self, super()._convert_query(query, params))
+    if _TEMPLATE_HOOK:
+        # Only for templates; forwarded as psycopg calls it, so that a change to this private
+        # signature can break templates only.
+        def _convert_query(self, *args: Any, **kwargs: Any) -> PostgresQuery:
+            return _convert_hook(self, super()._convert_query, args, kwargs)
 
 
 class AsyncAuditCursorMixin(AsyncCursor[Row]):
@@ -340,8 +390,8 @@ class AsyncAuditCursorMixin(AsyncCursor[Row]):
         scope = _current.get()
         run = cast(Any, super().execute)
         if _is_template(query):
-            with _template_call(self, scope):
-                await run(query, params, prepare=False if scope else prepare, binary=binary)
+            with _template_call(self, query, scope) as guarded:
+                await run(guarded, params, prepare=False if scope else prepare, binary=binary)
             return self
         text, may_prepare = _sql_text(self, query, scope)
         await run(text, params, prepare=prepare if may_prepare else False, binary=binary)
@@ -352,8 +402,8 @@ class AsyncAuditCursorMixin(AsyncCursor[Row]):
     ) -> None:
         scope = _current.get()
         if _is_template(query):
-            with _template_call(self, scope):
-                return await super().executemany(query, params_seq, returning=returning)
+            with _template_call(self, query, scope, sends=False) as guarded:
+                return await super().executemany(guarded, params_seq, returning=returning)
         text, may_prepare = _sql_text(self, query, scope)
         if may_prepare:
             return await super().executemany(text, params_seq, returning=returning)
@@ -380,8 +430,8 @@ class AsyncAuditCursorMixin(AsyncCursor[Row]):
     async def _stream_template(
         self, query: Query, params: Params | None, scope: Scope, binary: bool | None, size: int
     ) -> AsyncIterator[Row]:
-        rows = super().stream(query, params, binary=binary, size=size)
-        with _template_call(self, scope):
+        with _template_call(self, query, scope) as guarded:
+            rows = super().stream(guarded, params, binary=binary, size=size)
             first = await anext(rows, _END)
         if first is not _END:
             yield cast(Row, first)
@@ -399,8 +449,11 @@ class AsyncAuditCursorMixin(AsyncCursor[Row]):
         statement, _ = _sql_text(self, statement, scope)
         return super().copy(statement, params, writer=writer)
 
-    def _convert_query(self, query: Query, params: Params | None = None) -> PostgresQuery:
-        return _convert_hook(self, super()._convert_query(query, params))
+    if _TEMPLATE_HOOK:
+        # Only for templates; forwarded as psycopg calls it, so that a change to this private
+        # signature can break templates only.
+        def _convert_query(self, *args: Any, **kwargs: Any) -> PostgresQuery:
+            return _convert_hook(self, super()._convert_query, args, kwargs)
 
 
 _END: Any = object()

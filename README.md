@@ -91,7 +91,8 @@ apool = AsyncConnectionPool(dsn, connection_class=AsyncAuditConnection)
 `execute`, `executemany`, `stream` and `copy` carry the actor of the scope active when they are
 called. A statement that carries a tag is never prepared on the server, whatever
 `prepare_threshold` is. On Python 3.14 with psycopg 3.3, template strings work as queries:
-psycopg converts them as usual and the resulting text is tagged. Not tagged: server-side cursors
+psycopg converts them as usual and the resulting text is tagged. With another psycopg version,
+a template inside a scope raises `UnsupportedQueryError` before it is sent. Not tagged: server-side cursors
 (`conn.cursor(name=...)`) and psycopg's own `BEGIN`/`COMMIT`/`SAVEPOINT`; see
 [Writes that carry no tag](#writes-that-carry-no-tag) for the writes they make. Behind PgBouncer
 before 1.21 or with `max_prepared_statements = 0`, use `prepare_threshold=None`.
