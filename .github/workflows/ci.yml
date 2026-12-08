@@ -133,5 +133,16 @@ jobs:
             "$venv/bin/python" -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('psycopg') is not None)"
             (cd / && "$venv/bin/python" -c "import auditstream; assert '/site-packages/' in auditstream.__file__")
           done
-      # The smoke tests of tests/smoke, run from a copy outside the tree, are added as a step of
-      # their own by item 305-9, with no condition on the directory.
+      - name: Smoke tests on the installed wheel, from a copy outside the tree
+        run: |
+          set -euo pipefail
+          run="$RUNNER_TEMP/smoke"
+          mkdir -p "$run"
+          cp -r tests/smoke "$run/smoke_tests"
+          cd "$run"
+          for python in 3.11 3.14; do
+            # PYTHONSAFEPATH keeps the working directory off sys.path: only the wheel can be
+            # imported. A missing tests/smoke fails the copy above.
+            env -u PYTHONPATH PYTHONSAFEPATH=1 "$RUNNER_TEMP/venv-$python/bin/python" -m pytest \
+              -p no:cacheprovider -q --rootdir "$run" -o addopts="" smoke_tests
+          done

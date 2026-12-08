@@ -54,7 +54,9 @@ include = ["src/auditstream", "tests", "README.md", "LICENSE"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"
-testpaths = ["tests"]
+# tests/smoke is left out: it passes only against the wheel installed in a clean venv, where the
+# gate and CI run it from a copy outside the tree (see its module docstring).
+testpaths = ["tests/unit", "tests/conformance", "tests/integration"]
 # importlib: test modules of the same name live in tests/unit and tests/integration.
 addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
 # The repository root, so that tests import their shared code as `tests.support`.
