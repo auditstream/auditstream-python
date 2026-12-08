@@ -16,7 +16,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from flask import Flask, Request, copy_current_request_context, stream_with_context
+from flask import Blueprint, Flask, Request, copy_current_request_context, g, stream_with_context
 from flask import request as flask_request
 from flask_sqlalchemy import SQLAlchemy
 from psycopg.conninfo import conninfo_to_dict
@@ -276,3 +276,57 @@ def test_f036_a_copied_nested_context_in_a_thread_keeps_the_request_actor(
     assert app.test_client().post("/nested", headers=as_("alice")).status_code == 200
     with db.connect() as conn:
         assert (db.misattributed(conn, run, 3, user), errors) == ([], [])
+
+
+@pytest.fixture(params=DRIVERS)
+def blueprint_auth_app(request: pytest.FixtureRequest, database: Database) -> Iterator[Flask]:
+    """F-062 (audit proof): a Flask-SQLAlchemy app that authenticates in a blueprint
+    `before_request` hook (`g.user` from a header), with a resolver reading `g.user`, and the
+    default `required=False`."""
+    driver = request.param
+    app = Flask(__name__)
+    connect_args: dict[str, Any] = conninfo_to_dict(database.dsn)
+    if driver == "psycopg":
+        connect_args["prepare_threshold"] = 0
+    app.config |= {
+        "SQLALCHEMY_DATABASE_URI": f"postgresql+{driver}://",
+        "SQLALCHEMY_ENGINE_OPTIONS": {"connect_args": connect_args},
+    }
+    sqla = SQLAlchemy()
+    sqla.init_app(app)
+
+    bp = Blueprint("api", __name__)
+
+    @bp.before_request
+    def load_user() -> None:
+        g.user = flask_request.headers.get(ACTOR)
+
+    @bp.post("/notes/<run>")
+    def create(run: str) -> str:
+        sqla.session.execute(insert(note).values(run=run, writer=g.user, body="blueprint"))
+        sqla.session.commit()
+        return "created"
+
+    app.register_blueprint(bp, url_prefix="/api")
+
+    def g_user_actor(_req: Request) -> dict[str, str] | None:
+        writer = g.get("user")
+        return None if writer is None else user(writer)
+
+    # Initialized after the authentication (the blueprint and its hook), as docs/flask.md asks.
+    Auditstream(app, actor=g_user_actor, sqlalchemy=sqla)
+
+    yield app
+    with app.app_context():
+        for engine in sqla.engines.values():
+            engine.dispose()
+
+
+def test_f062_blueprint_authentication_hook_gives_the_actor(
+    blueprint_auth_app: Flask, run: str
+) -> None:
+    client = blueprint_auth_app.test_client()
+    for writer in ("alice", "bob"):
+        assert client.post(f"/api/notes/{run}", headers=as_(writer)).status_code == 200
+    # Each row's writer is the user the blueprint hook loaded; its actor must be that user.
+    assert_attributed(run, 2)

@@ -17,6 +17,7 @@ from flask import (
     Flask,
     Request,
     copy_current_request_context,
+    g,
     request,
     send_file,
     stream_with_context,
@@ -96,7 +97,13 @@ def test_the_resolvers_receive_the_request_and_context_needs_an_actor() -> None:
     got = client.get("/context", headers={**as_("alice"), "X-Request-Id": "req-1"})
     assert got.json == {"request_id": "req-1"}
     assert client.get("/me").json == {"id": None}
-    assert seen == [("actor", "/context"), ("context", "/context"), ("actor", "/me")]
+    # Without an actor, the resolver is called again just before the view (blueprint hooks).
+    assert seen == [
+        ("actor", "/context"),
+        ("context", "/context"),
+        ("actor", "/me"),
+        ("actor", "/me"),
+    ]
 
 
 def test_an_actor_object_and_its_mapping_build_the_same_scope() -> None:
@@ -655,3 +662,53 @@ def test_a_context_of_another_app_pushed_inside_a_request_resets_after_its_app_t
 
     got = outer.test_client().get("/nested-app", headers=as_("alice"))
     assert (got.json, seen) == ({"after": "alice"}, ["mallory"])
+
+
+def blueprint_auth_app(**options: Any) -> tuple[Flask, list[str | None]]:
+    """F-062: authentication in a blueprint `before_request` hook, which Flask runs after every
+    app-level one, the extension's included; the resolver reads what the hook loaded."""
+    app = Flask(__name__)
+    api = Blueprint("api", __name__, url_prefix="/api")
+    ran: list[str | None] = []
+
+    @api.before_request
+    def load_user() -> None:
+        g.user = request.headers.get(ACTOR)
+
+    @api.get("/me")
+    def me() -> dict[str, Any]:
+        ran.append(current_id())
+        return {"id": current_id()}
+
+    app.register_blueprint(api)
+
+    def g_user(_req: Request) -> dict[str, str] | None:
+        writer = g.get("user")
+        return None if writer is None else {"type": "user", "id": writer}
+
+    Auditstream(app, actor=g_user, **options)
+    return app, ran
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_f062_a_blueprint_authentication_hook_gives_the_actor(required: bool) -> None:
+    app, ran = blueprint_auth_app(required=required)
+    client = app.test_client()
+    with audit.scope({"type": "service", "id": "worker"}) as outer:
+        for writer in ("alice", "bob"):
+            assert client.get("/api/me", headers=as_(writer)).json == {"id": writer}
+        assert audit.current() is outer
+    # Without an actor once the blueprint hooks ran: denied before the view, or no scope.
+    assert client.get("/api/me").status_code == (401 if required else 200)
+    assert ran == (["alice", "bob"] if required else ["alice", "bob", None])
+
+
+def test_a_scope_opened_before_the_view_of_a_hand_pushed_context_is_reset() -> None:
+    app, ran = blueprint_auth_app()
+    with app.test_request_context("/api/me", headers=as_("alice")):
+        assert app.preprocess_request() is None
+        assert current_id() is None  # the blueprint hook loaded the user, after the resolver
+        assert app.dispatch_request() == {"id": "alice"}
+        assert current_id() == "alice"
+    assert audit.current() is None
+    assert ran == ["alice"]
