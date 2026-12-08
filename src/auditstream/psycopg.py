@@ -130,9 +130,21 @@ def _standard_conforming_strings(cur: AnyCursor) -> bool:
     return cur.connection.info.parameter_status("standard_conforming_strings") != "off"
 
 
+# PostgreSQL's SJIS is Microsoft's code page 932, NEC and IBM extensions included, as psycopg2
+# maps it. psycopg's `shift_jis` splits such a character (FA5C, 纊) into a lone byte and a
+# backslash, which the lexer would read as an escape that PostgreSQL never sees (F-007).
+_LEXING_CODECS = {"shift_jis": "cp932"}
+
+
+def _codec(conn: AnyConnection) -> str:
+    """The codec that reads the bytes sent on `conn` as PostgreSQL does."""
+    encoding = conn.info.encoding
+    return _LEXING_CODECS.get(encoding, encoding)
+
+
 def _sql_text(cur: AnyCursor, query: Query, scope: Scope | None) -> tuple[Query, bool]:
     """The query to send and whether it may be prepared (step 2 and 3 of DESIGN 3.1)."""
-    encoding = cur.connection.info.encoding
+    encoding = _codec(cur.connection)
     if isinstance(query, str):
         text = query
     elif isinstance(query, bytes):
@@ -202,7 +214,7 @@ class _Pending:
         self.applied = False
 
     def apply(self, pgq: PostgresQuery) -> None:
-        encoding = self.cursor.connection.info.encoding
+        encoding = _codec(self.cursor.connection)
         text = pgq.query.decode(encoding, "surrogateescape")
         scs = _standard_conforming_strings(self.cursor)
         out = outgoing(text, self.scope, standard_conforming_strings=scs)
