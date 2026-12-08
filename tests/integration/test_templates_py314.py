@@ -20,7 +20,7 @@ from auditstream.psycopg import AsyncAuditConnection, AuditConnection
 from auditstream.transport import decode_sql, retag_sql
 from tests.support import db
 from tests.support.db import Database
-from tests.support.tags import auditstream_keys
+from tests.support.tags import BAIT, TAG_ALICE, auditstream_keys, recorded_ids
 
 ALICE = {"type": "user", "id": "alice"}
 BOB = {"type": "user", "id": "bob"}
@@ -173,3 +173,131 @@ def test_psycopg2_refuses_a_template_inside_a_scope(database: Database) -> None:
         assert not isinstance(raised.value, UnsupportedQueryError)
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("fmt", ["plain", "literal"])
+def test_template_values_never_override_the_scope(database: Database, fmt: str) -> None:
+    """F-012: `ClientCursor` merges `{v}` and `{v:l}` values into the text client-side. Whatever
+    a value holds, the scope's tag stays last and alone and the scope's actor is recorded
+    (spec/transport.md, "Statements that already carry a tag")."""
+    run = str(uuid.uuid4())
+    with AuditConnection.connect(database.dsn, cursor_factory=ClientCursor) as conn:
+        cur = conn.cursor()
+        with audit.scope(ALICE):
+            for v in BAIT:
+                if fmt == "plain":
+                    cur.execute(
+                        t"INSERT INTO note (run, writer, body) VALUES ({run}, 'alice', {v})"
+                    )
+                else:
+                    cur.execute(
+                        t"INSERT INTO note (run, writer, body) VALUES ({run:l}, 'alice', {v:l})"
+                    )
+        sent = db.sent_queries(conn)
+        assert len(sent) == len(BAIT)
+        for text in sent:
+            assert text.endswith(TAG_ALICE), text
+            assert auditstream_keys(text) == 1, text
+        assert recorded_ids(db.changes(conn)) == ["alice"] * len(BAIT)
+        stored = db.rows(conn, "SELECT body FROM note WHERE run = %s ORDER BY id", (run,))
+        assert stored == [(value,) for value in BAIT]
+        conn.rollback()
+
+
+# F-065: the template routes of `executemany` (sync and async) and of the async `stream` and
+# `copy`. psycopg 3.3 itself cannot run `executemany` with an interpolated template (it prepares
+# the statement with no parameter), so `executemany` takes an interpolation-free `Template` and
+# `None` params, the one shape psycopg runs.
+EXECUTEMANY_ROWS = 7
+HERE = "WHERE xact_id = pg_current_xact_id() ORDER BY id"
+PREPARED_TAGGED = (
+    "SELECT count(*) FROM pg_prepared_statements"
+    " WHERE statement LIKE '%' || 'auditstream' || '=' || '%'"
+)
+
+
+def interpolation_free(run: str) -> Template:
+    return Template(f"INSERT INTO note (run, writer, body) VALUES ('{run}', 'alice', 'x')")
+
+
+def assert_tagged(text: str) -> None:
+    assert auditstream_keys(text) == 1, text
+    assert text.endswith("*/"), text
+    assert decode_sql(text).actor == ALICE, text
+
+
+@pytest.mark.parametrize("prepare_threshold", [0, 5])
+def test_sync_executemany_takes_templates(database: Database, prepare_threshold: int) -> None:
+    run = str(uuid.uuid4())
+    with AuditConnection.connect(database.dsn, prepare_threshold=prepare_threshold) as conn:
+        with audit.scope(ALICE):
+            conn.cursor().executemany(interpolation_free(run), [None] * EXECUTEMANY_ROWS)
+        assert conn.prepare_threshold == prepare_threshold
+        sent = db.sent_queries(conn)
+        assert len(sent) == EXECUTEMANY_ROWS
+        for text in sent:
+            assert_tagged(text)
+        assert [c[0] for c in db.changes(conn)] == [ALICE] * EXECUTEMANY_ROWS
+        assert conn.execute(PREPARED_TAGGED).fetchone() == (0,)
+        conn.rollback()
+
+
+@pytest.mark.parametrize("prepare_threshold", [0, 5])
+def test_async_executemany_takes_templates(database: Database, prepare_threshold: int) -> None:
+    run = str(uuid.uuid4())
+
+    async def main() -> tuple[list[str], list[Any], Any, Any]:
+        conn = await AsyncAuditConnection.connect(database.dsn, prepare_threshold=prepare_threshold)
+        async with conn:
+            async with audit.scope(ALICE):
+                await conn.cursor().executemany(interpolation_free(run), [None] * EXECUTEMANY_ROWS)
+            threshold = conn.prepare_threshold
+            sent = await (await conn.execute(f"SELECT query FROM sent_query {HERE}")).fetchall()
+            actors = await (
+                await conn.execute(f"SELECT actor FROM auditstream.changes {HERE}")
+            ).fetchall()
+            prepared = await (await conn.execute(PREPARED_TAGGED)).fetchone()
+            await conn.rollback()
+            return [r[0] for r in sent], [r[0] for r in actors], prepared, threshold
+
+    sent, actors, prepared, threshold = asyncio.run(main())
+    assert threshold == prepare_threshold
+    assert len(sent) == EXECUTEMANY_ROWS
+    for text in sent:
+        assert_tagged(text)
+    assert actors == [ALICE] * EXECUTEMANY_ROWS
+    assert prepared == (0,)
+
+
+def test_async_stream_and_copy_take_templates(database: Database) -> None:
+    """The async twin of `test_stream_and_copy_take_templates`: both read the scope when they
+    are called, not when they are iterated or entered."""
+    run = str(uuid.uuid4())
+
+    async def main() -> tuple[str, list[Any], list[str], list[Any], Any]:
+        conn = await AsyncAuditConnection.connect(database.dsn, prepare_threshold=0)
+        async with conn:
+            async with audit.scope(ALICE):
+                rows = conn.cursor().stream(t"SELECT current_query(), {run}")
+                empty = conn.cursor().stream(t"SELECT current_query() WHERE {run} = ''")
+                copy = conn.cursor().copy(t"COPY {'note':i} (run, writer, body) FROM STDIN")
+            async with copy as writer:
+                await writer.write_row((run, "alice", "x"))
+            streamed = [r async for r in rows]
+            nothing = [r async for r in empty]
+            sent = await (await conn.execute(f"SELECT query FROM sent_query {HERE}")).fetchall()
+            actors = await (
+                await conn.execute(f"SELECT actor FROM auditstream.changes {HERE}")
+            ).fetchall()
+            prepared = await (await conn.execute(PREPARED_TAGGED)).fetchone()
+            await conn.rollback()
+            [(text, _)] = streamed
+            return text, nothing, [r[0] for r in sent], [r[0] for r in actors], prepared
+
+    text, nothing, sent, actors, prepared = asyncio.run(main())
+    assert_tagged(text)
+    assert nothing == []
+    [copied] = sent
+    assert_tagged(copied)
+    assert actors == [ALICE]
+    assert prepared == (0,)
