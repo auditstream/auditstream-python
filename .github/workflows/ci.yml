@@ -212,12 +212,12 @@ jobs:
             uv venv "$venv" --python "$python"
             # The core has no dependencies (DESIGN.md 1.1): no extra here, and psycopg must not
             # be importable, so that a stray driver import in the core fails this job.
-            uv pip install --python "$venv/bin/python" "auditstream @ file://$wheel" pytest
+            uv pip install --python "$venv/bin/python" "auditstream-sdk @ file://$wheel" pytest
             "$venv/bin/python" -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('psycopg') is not None)"
             (cd / && "$venv/bin/python" -c "import auditstream; assert '/site-packages/' in auditstream.__file__")
             # Then the extras the wheel declares, as the local gate installs them: the smoke tests
             # import `auditstream.flask`, which needs the `flask` extra.
-            extras="$("$venv/bin/python" -c "import importlib.metadata as m; print(','.join(m.metadata('auditstream').get_all('Provides-Extra') or []))")"
+            extras="$("$venv/bin/python" -c "import importlib.metadata as m; print(','.join(m.metadata('auditstream-sdk').get_all('Provides-Extra') or []))")"
             uv pip install --python "$venv/bin/python" "auditstream-sdk[$extras] @ file://$wheel"
           done
       - name: Smoke tests on the installed wheel, from a copy outside the tree
