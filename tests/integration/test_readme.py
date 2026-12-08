@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import re
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -90,3 +92,47 @@ def test_the_psycopg2_snippet_runs_and_audits(database: Database) -> None:
         conn.rollback()
     names["conn"].close()
     pool.closeall()
+
+
+def test_the_psycopg3_snippet_runs_and_audits(database: Database) -> None:
+    """The README's psycopg 3 block, run as written with `dsn` given (audit finding S-035): it
+    runs outside an event loop, and the connection and both pools it makes record the scope's
+    actor once the async pool is opened at startup as its comment says."""
+    section = README.read_text(encoding="utf-8").split("## psycopg 3\n", 1)[1].split("\n## ")[0]
+    block = re.search(r"```python\n(.*?)```", section, re.S)
+    assert block is not None, "no python block in the psycopg 3 section"
+    names: dict[str, Any] = {"dsn": database.dsn}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # a deprecated default, such as `open`, fails too
+        exec(block[1], names)  # the README's own code, with no running event loop
+    insert = "INSERT INTO note (body) VALUES ('readme')"
+    conn, pool, apool = names["conn"], names["pool"], names["apool"]
+    try:
+        with pool.connection() as pooled:
+            for c in (conn, pooled):
+                with audit.scope({"type": "user", "id": "usr_42"}):
+                    c.execute(insert)
+                assert [actor["id"] for actor, _, _ in db.changes(c)] == ["usr_42"]
+                c.rollback()
+
+        async def run_async() -> list[Any]:
+            await apool.open()  # what the README's comment says to do at startup
+            try:
+                async with apool.connection() as aconn:
+                    with audit.scope({"type": "user", "id": "usr_42"}):
+                        await aconn.execute(insert)
+                    cur = await aconn.execute(
+                        "SELECT actor->>'id' FROM auditstream.changes"
+                        " WHERE xact_id = pg_current_xact_id() ORDER BY id",
+                        prepare=False,
+                    )
+                    found = [row[0] for row in await cur.fetchall()]
+                    await aconn.rollback()
+                    return found
+            finally:
+                await apool.close()
+
+        assert asyncio.run(run_async()) == ["usr_42"]
+    finally:
+        conn.close()
+        pool.close()
