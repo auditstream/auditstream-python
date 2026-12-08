@@ -27,3 +27,21 @@ def database() -> Database:
         pooler=env.pooler(),
         pg_major=env.pg_major(),
     )
+
+
+@pytest.fixture(scope="session")
+def sqlalchemy_line() -> str:
+    """The SQLAlchemy version of the session, printed and checked against the line the run asks
+    for: the gate and CI run the database tests on SQLAlchemy 2.0 and on 2.1, and set
+    `AUDITSTREAM_TEST_SQLALCHEMY` to the line each run must use (DESIGN 4 and 7)."""
+    import os  # noqa: PLC0415
+
+    import sqlalchemy  # noqa: PLC0415
+
+    version = sqlalchemy.__version__
+    print(f"SQLAlchemy {version}")
+    line = os.environ.get("AUDITSTREAM_TEST_SQLALCHEMY", "").strip()
+    if line:
+        assert line in ("2.0", "2.1"), f"AUDITSTREAM_TEST_SQLALCHEMY is {line!r}"
+        assert version.startswith(f"{line}."), f"SQLAlchemy {version}, not {line}"
+    return version

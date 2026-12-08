@@ -55,7 +55,7 @@ jobs:
       - run: uv run --no-sync python -m pytest tests/unit
 
   database:
-    name: database (PostgreSQL ${{ matrix.pg }}, ${{ matrix.pooler }}, Python ${{ matrix.python }})
+    name: database (PostgreSQL ${{ matrix.pg }}, ${{ matrix.pooler }}, Python ${{ matrix.python }}, SQLAlchemy ${{ matrix.sqlalchemy }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -66,16 +66,26 @@ jobs:
         python: ["3.14"]
         pg: ["15", "16", "17", "18", "19"]
         pooler: ["none", "pgbouncer"]
+        # Both supported lines, each at its latest release (DESIGN 4).
+        sqlalchemy: ["2.0", "2.1"]
         include:
           - python: "3.11"
             pg: "15"
             pooler: "none"
+            sqlalchemy: "2.0"
+          - python: "3.11"
+            pg: "15"
+            pooler: "none"
+            sqlalchemy: "2.1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: pipx install "uv==$UV_VERSION"
       - run: uv sync --locked --all-extras --group dev --python "${{ matrix.python }}"
+      # The lock file has the latest SQLAlchemy 2.1; the 2.0 jobs install the latest 2.0 over it.
+      - if: matrix.sqlalchemy == '2.0'
+        run: uv pip install --python .venv/bin/python "sqlalchemy>=2.0,<2.1"
       - name: Fetch the specification that conformance.json pins
         env:
           GH_TOKEN: ${{ github.token }}
@@ -105,6 +115,9 @@ jobs:
           echo "AUDITSTREAM_ENGINE_BIN=$RUNNER_TEMP/$name/auditstream" >>"$GITHUB_ENV"
       - run: scripts/ci/postgresql.sh "${{ matrix.pg }}" "${{ matrix.pooler }}"
       - run: uv run --no-sync python -m pytest tests/conformance tests/integration
+        env:
+          # The sqlalchemy_line fixture fails the job when SQLAlchemy is not on this line.
+          AUDITSTREAM_TEST_SQLALCHEMY: ${{ matrix.sqlalchemy }}
       - name: No tagged statement prepared on the server
         if: always()
         run: uv run --no-sync python scripts/ci/check_prepared.py "$POSTGRESQL_LOG"
