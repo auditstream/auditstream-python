@@ -452,26 +452,60 @@ def test_a_context_pushed_inside_a_request_without_an_actor_has_none() -> None:
     assert got.json == {"inside": None, "after": "alice"}
 
 
-def test_exempt_survives_a_wrapping_decorator_and_redirects_need_no_actor() -> None:
+def wrapping(view: Any) -> Any:
+    @functools.wraps(view)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return view(*args, **kwargs)
+
+    return wrapper
+
+
+def test_exempt_goes_under_the_route_decorator_and_redirects_need_no_actor() -> None:
     app, ext = make_app(required=True)
 
-    def wrapping(view: Any) -> Any:
+    @app.get("/health/")
+    @ext.exempt
+    @wrapping
+    def health() -> str:
+        return "ok"
+
+    # A decorator above `ext.exempt` makes another function: that endpoint is not exempt.
+    @app.get("/status")
+    @wrapping
+    @ext.exempt
+    def status() -> str:
+        return "ok"
+
+    client = app.test_client()
+    assert client.get("/health/").data == b"ok"
+    assert client.get("/status").status_code == 401
+    assert client.get("/status", headers=as_("alice")).data == b"ok"
+    # The trailing-slash redirect runs no view.
+    assert client.get("/health").status_code == 308
+
+
+def test_an_endpoint_built_from_an_exempt_view_is_not_exempt() -> None:
+    # S-090: an exemption covers only the function `ext.exempt` returned. An endpoint made from
+    # it by a decorator that copies its attributes must not be exempt too (it failed open).
+    app, ext = make_app(required=True)
+
+    @app.get("/health")
+    @ext.exempt
+    def health() -> dict[str, Any]:
+        return {"id": current_id()}
+
+    def admin_only(view: Any) -> Any:
         @functools.wraps(view)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             return view(*args, **kwargs)
 
         return wrapper
 
-    @app.get("/health/")
-    @wrapping
-    @ext.exempt
-    def health() -> str:
-        return "ok"
-
+    app.add_url_rule("/admin/purge", "purge", admin_only(health))
     client = app.test_client()
-    assert client.get("/health/").data == b"ok"
-    # The trailing-slash redirect runs no view.
-    assert client.get("/health").status_code == 308
+    assert client.get("/health").json == {"id": None}
+    assert client.get("/admin/purge").status_code == 401
+    assert client.get("/admin/purge", headers=as_("root")).json == {"id": "root"}
 
 
 def test_an_exemption_belongs_to_the_extension_that_made_it() -> None:

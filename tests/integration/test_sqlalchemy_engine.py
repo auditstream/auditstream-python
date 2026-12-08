@@ -113,8 +113,12 @@ POOLS: dict[str, dict[str, Any]] = {
 }
 BOB = {"type": "user", "id": "bob"}
 ACTORS = {"alice": ALICE, "bob": BOB}
+# With a timeout, pg_terminate_backend waits until the backend has exited (PostgreSQL 14+). Without
+# it the checkout's ping could reach a backend still exiting: psycopg then reports "connection
+# socket closed" on a connection it does not mark closed, and SQLAlchemy's do_ping hides the
+# disconnect behind a ProgrammingError when it restores autocommit, so pre-ping replaces nothing.
 TERMINATE = (
-    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+    "SELECT pg_terminate_backend(pid, 10000) FROM pg_stat_activity"
     " WHERE datname = current_database() AND pid <> pg_backend_pid()"
     " AND backend_type = 'client backend'"
 )
@@ -134,7 +138,8 @@ def test_f023_pools_carry_no_actor_between_checkouts(
         for writer in ("alice", None, "bob", None, "alice"):
             if writer == "bob":  # the pooled backend dies; pre-ping replaces it at checkout
                 with db.connect(database.direct_dsn, autocommit=True) as admin:
-                    admin.execute(TERMINATE)
+                    exited = [row[0] for row in admin.execute(TERMINATE)]
+                assert all(exited), "a terminated backend had not exited after 10 s"
             with sa_engine.connect() as connection:
                 pids.append(connection.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
                 if writer is None:
