@@ -126,6 +126,20 @@ flushes, Core, savepoints and bulk operations carry the actor of the scope activ
 so flush or commit inside the scope. See [docs/sqlalchemy.md](docs/sqlalchemy.md) and the
 runnable [example](examples/sqlalchemy/).
 
+## Flask
+
+```python
+from auditstream.flask import Auditstream
+
+db.init_app(app)
+Auditstream(app, actor=lambda request: {"type": "user", "id": ...}, required=True, sqlalchemy=db)
+```
+
+`pip install "auditstream[flask]"`: each request runs with the actor the resolver returns, up to
+the end of its response, under the Werkzeug server and gunicorn `sync`, `gthread` and `gevent`
+workers, and in async views. `required=True` answers 401 without an actor. See
+[docs/flask.md](docs/flask.md) and the runnable [example](examples/flask/).
+
 ## License
 
 [MIT](LICENSE)

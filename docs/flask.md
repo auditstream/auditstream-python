@@ -1,0 +1,108 @@
+# Flask
+
+`auditstream.flask` sets the actor once per request: the application gives a resolver, and the
+`Auditstream` extension opens the actor scope for each request and closes it when the request
+ends, on errors and streamed responses too. Every audited statement the request sends carries
+its actor (see [docs/sqlalchemy.md](sqlalchemy.md)). A runnable example is in
+[`examples/flask/`](../examples/flask/).
+
+## Install
+
+```sh
+pip install "auditstream[flask,sqlalchemy,psycopg]" Flask-SQLAlchemy
+```
+
+Flask 3.0 or newer. Use psycopg 3 or psycopg2, directly or through Flask-SQLAlchemy.
+
+## Set up
+
+```python
+from auditstream import Context, safe_request_id
+from auditstream.flask import Auditstream
+
+
+def request_actor(request):
+    user = current_user_of(request)  # your authentication
+    return None if user is None else {"type": "user", "id": user.id}
+
+
+def request_context(request):
+    return Context(request_id=safe_request_id(request.headers.get("X-Request-Id")))
+
+
+db.init_app(app)  # Flask-SQLAlchemy first
+ext = Auditstream(app, actor=request_actor, context=request_context, required=True, sqlalchemy=db)
+```
+
+Or `ext = Auditstream(actor=...)`, then `ext.init_app(app)` in an application factory; keywords
+given to `init_app` replace the constructor's for that app.
+
+- `actor(request)` returns an `Actor`, its JSON mapping, or `None` for a request without an
+  actor. It runs in a `before_request` function appended after those already registered, so
+  initialize `Auditstream` after the authentication extensions it reads.
+- `context(request)` returns a `Context` or `None` (the default: nothing is recorded). It runs
+  only when there is an actor. Pass client-supplied IDs through `safe_request_id`: an unsafe one
+  would make the request fail.
+- Exceptions of the resolvers propagate unchanged. An invalid actor raises `InvalidActorError`,
+  a 500: a programming error, not a client error.
+
+## Requiring an actor
+
+With `required=True`, a request without an actor raises `ActorRequiredError` before the view
+runs, and Flask answers 401. Render it with `errorhandler(ActorRequiredError)` or
+`errorhandler(401)`; the default answer has no `WWW-Authenticate` header, since the scheme is the
+application's, so add it there.
+
+Not denied: views marked with `ext.exempt`, Flask's static views, automatic `OPTIONS` answers
+(CORS preflights), and routing errors (404, 405, trailing-slash redirects), where no view runs.
+Put `@ext.exempt` below the route decorator; decorators above it keep the mark when they use
+`functools.wraps`. An exemption belongs to the extension that made it.
+
+```python
+@app.get("/health")
+@ext.exempt
+def health():
+    return "ok"
+```
+
+## How long the scope lasts
+
+The extension wraps `app.wsgi_app`: each request runs in a fresh copy of the worker's
+`contextvars` context, with no scope, so it never inherits another request's actor. The scope
+lasts until the server closes the response: streamed responses write with the request's actor,
+with or without `stream_with_context`. Error handlers and `teardown_request` functions run under
+it too.
+
+A request context pushed by hand (`app.test_request_context()`, or one pushed inside a request)
+gets its own scope, reset when the context is popped. If an application `teardown_request`
+function raises, Flask stops the teardown and that reset does not run.
+
+Work handed to another thread does not inherit the scope: submit `audit.bind(fn)`.
+
+## Async views
+
+Flask runs async views (`flask[async]`) through asgiref, which copies the request's context, so
+the view and the tasks it starts see the request's scope, with sync and async drivers alike.
+
+## Workers
+
+The Werkzeug server, gunicorn `sync`, `gthread` and `gevent` workers are supported: each request
+runs in its own context, threads are reused safely, and each greenlet has its own context.
+Under gevent:
+
+- psycopg 3 detects gevent's patching when it is imported, so import it after the patching: do
+  not use `gunicorn --preload` with an application that imports psycopg in the master, or set
+  `PSYCOPG_WAIT_FUNC`.
+- psycopg2 needs `psycogreen`: call `psycogreen.gevent.patch_psycopg()` in each worker, for
+  example in `create_app()` or a `post_fork` hook.
+
+## Flask-SQLAlchemy and Flask-Migrate
+
+`sqlalchemy=db` instruments every engine of `db` for the app, binds included. Initialize
+`Auditstream` after `db.init_app(app)`; otherwise it raises `RuntimeError`. Flask-SQLAlchemy's
+session is scoped to the app context, so requests never share one; flush or commit inside the
+request.
+
+`auditstream init --migrations alembic --table public.invoice --out migrations/versions` writes
+an Alembic revision next to Flask-Migrate's own, on its current head. `flask db upgrade` applies
+it; it runs outside any request, so its statements carry no actor.
