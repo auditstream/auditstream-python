@@ -11,21 +11,27 @@ See [docs/flask.md](../../docs/flask.md) for the extension itself.
 You need PostgreSQL 15 or newer, the [`auditstream` CLI](https://auditstream.dev/docs/getting-started/)
 and Python 3.11 or newer.
 
-1. Create the table and install capture on it, on a direct (not pooled) connection as a role
-   that may install it:
+1. On a direct (not pooled) connection as a role that may install capture, create the
+   application role `app_user` (a login, not a superuser), the table, with the grants the app
+   needs (`schema.sql`), and capture on it. `--app-role app_user` lets `app_user` read the history
+   too. Give `app_user` a password or another way to authenticate, as your server requires.
 
    ```sh
    export DATABASE_URL="postgresql://postgres@localhost/shop"
+   psql "$DATABASE_URL" -c "CREATE ROLE app_user LOGIN"
    psql "$DATABASE_URL" -f schema.sql
-   auditstream init --migrations sql --table public.shop_order --dry-run | psql "$DATABASE_URL"
+   auditstream init --migrations sql --table public.shop_order --app-role app_user --dry-run \
+     | psql "$DATABASE_URL"
    ```
 
-2. Install the SDK with Flask, Flask-SQLAlchemy and a driver, and run the example. A plain
-   `postgresql://` URL uses psycopg 3; `postgresql+psycopg2://` uses psycopg2 (install
-   `psycopg2-binary`).
+2. Install the SDK with Flask, Flask-SQLAlchemy and a driver, and run the example as
+   `app_user`, not as the superuser of step 1: the history is worth the trust placed in the role
+   that writes. A plain `postgresql://` URL uses psycopg 3; `postgresql+psycopg2://` uses
+   psycopg2 (install `psycopg2-binary`).
 
    ```sh
    pip install "auditstream[flask,sqlalchemy,psycopg]" Flask-SQLAlchemy
+   export DATABASE_URL="postgresql://app_user@localhost/shop"
    python app.py
    ```
 
