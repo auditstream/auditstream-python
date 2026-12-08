@@ -334,12 +334,12 @@ def _readable_as(sql: str, span: CommentSpan, encoded: str) -> bool:
     return tag.kind == "found" and tag.value == encoded
 
 
-def _dropped_start(sql: str, floor: int, span: CommentSpan) -> int:
+def _dropped_start(sql: str, floor: int, span: CommentSpan, ends_statement: bool) -> int:
     """Where the text dropped with an emptied comment starts: the comment and the whitespace
     before it, never before `floor`. When more than whitespace follows the comment, the scan
     back stops at a line break, so the line break that ends a `--` comment stays and the text
-    after it is not pulled into that comment (TypeScript `startOfDroppedComment`)."""
-    ends_statement = sql[span.end :].strip(SQL_WHITESPACE) == ""
+    after it is not pulled into that comment (TypeScript `startOfDroppedComment`).
+    `ends_statement`: only whitespace follows the comment."""
     start = span.start
     while start > floor:
         before = sql[start - 1]
@@ -361,13 +361,16 @@ def _remove_tags(sql: str, edits: list[_Edit]) -> str:
     byte for byte, and a comment left without pairs goes with the whitespace before it."""
     parts: list[str] = []
     cursor = 0
+    # Where the text ends but for trailing whitespace, found once: a comment ending there ends
+    # the statement. Slicing the rest of the text for each comment was quadratic (F-002).
+    content_end = len(sql.rstrip(SQL_WHITESPACE))
     for span, kept in edits:
         if kept:
             parts.append(sql[cursor : span.start])
             parts.append("/*" + ",".join(kept) + "*/")
             cursor = span.end
             continue
-        start = _dropped_start(sql, cursor, span)
+        start = _dropped_start(sql, cursor, span, ends_statement=span.end >= content_end)
         parts.append(sql[cursor:start])
         # When the line break before the comment stays, drop the whitespace after the comment
         # instead, so the text that followed it starts the next line as before.

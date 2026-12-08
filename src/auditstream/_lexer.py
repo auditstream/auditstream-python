@@ -37,6 +37,7 @@ TAIL_WINDOW = 4096
 SQL_WHITESPACE = " \t\n\r\x0b\x0c"
 _TRAILING = SQL_WHITESPACE + ";"
 _NEWLINES = "\n\r"
+_LINE_BREAK = re.compile(r"[\r\n]")
 
 # Characters that cannot start a quote, a comment, whitespace or a dollar quote: runs of them
 # are ordinary tokens, skipped at once. `$`, `-` and `/` are examined one at a time.
@@ -90,10 +91,10 @@ def _starts_token(sql: str, index: int) -> bool:
 
 def _line_comment_end(sql: str, start: int) -> int | None:
     """The index after the line break that ends the `--` comment at `start`; `None` if none."""
-    lf = sql.find("\n", start + 2)
-    cr = sql.find("\r", start + 2)
-    ends = [index for index in (lf, cr) if index != -1]
-    return min(ends) + 1 if ends else None
+    # One search for either line break: two `str.find` calls would each scan to the end of
+    # the text for a break it does not hold, once per comment (F-001).
+    line_break = _LINE_BREAK.search(sql, start + 2)
+    return line_break.end() if line_break else None
 
 
 def _block_comment(sql: str, start: int) -> CommentSpan:
