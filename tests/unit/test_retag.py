@@ -274,6 +274,20 @@ def test_retag_removes_invalid_duplicate_and_earlier_keys(sql: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "after", ["/*free text*/", "/**/", "/* note */;", "\n/* note */;", TP], ids=repr
+)
+def test_retag_replaces_the_scope_tag_when_another_comment_follows(after: str) -> None:
+    # The scope's own tag may go out unchanged only as the final comment of the run: readers
+    # extract `after` here and would record no actor (spec/transport.md, "Statements that
+    # already carry a tag"). Inside scope A, only the last-element guard of `retag_sql`
+    # decides this case (F-003).
+    sql = f"SELECT 1 {A.comment} {after}"
+    out = check_retagged(sql, A)
+    assert out != sql
+    assert out.endswith(A.comment)
+
+
+@pytest.mark.parametrize(
     "sql",
     [
         f"SELECT 1 /* auditstream='{ENC_A}' */",
@@ -323,6 +337,44 @@ def test_retag_with_standard_conforming_strings_off() -> None:
     on = retag_sql(sql, B)
     assert on == f"{sql} /*auditstream='{ENC_B}'*/"
     assert records(on, B)
+
+
+def test_tag_sql_passes_standard_conforming_strings() -> None:
+    sql = f"SELECT 'a\\'' {B.comment}"
+    # On: `'a\'` is the string and `' /*…` never closes, so A's tag is appended.
+    assert tag_sql(sql, A) == f"{sql} {A.comment}"
+    # Off: `'a\''` is one string, B's tag is the final comment and is kept.
+    assert tag_sql(sql, A, standard_conforming_strings=False) == sql
+
+
+def test_retag_passes_standard_conforming_strings_after_tag_removal() -> None:
+    # After B's tag is removed, the text must end in a `--` comment (on) or not: a wrong
+    # setting would put the tag after a space inside the comment, or a line break too many.
+    sql = f"SELECT '\\' --\n{B.comment}"
+    assert retag_sql(sql, A) == f"SELECT '\\' --\n{A.comment}"
+    sql = f"SELECT 'a\\'' --\n{B.comment}"
+    off = retag_sql(sql, A, standard_conforming_strings=False)
+    assert off == f"SELECT 'a\\'' --\n{A.comment}"
+
+
+def test_retag_removes_a_tag_after_an_escaped_pair() -> None:
+    # `\'` does not close the value of `a`: the pair stays and B's pair goes (F-071).
+    sql = f"SELECT 1 /*a='\\'',auditstream='{ENC_B}'*/"
+    assert check_retagged(sql, A) == f"SELECT 1 /*a='\\''*/ {A.comment}"
+
+
+@pytest.mark.parametrize(
+    ("after", "expected"),
+    [(" ", f"  {A.comment}"), ("\n", f"\n {A.comment}")],
+    ids=["space", "line-feed"],
+)
+def test_retag_removes_a_tag_at_the_start_of_the_text(after: str, expected: str) -> None:
+    assert check_retagged(B.comment + after, A) == expected
+
+
+def test_retag_removes_a_duplicate_tag_followed_only_by_whitespace() -> None:
+    sql = f"\r {A.comment}\r{A.comment}"
+    assert check_retagged(sql, A) == f"\r {A.comment}"
 
 
 def test_retag_keeps_pairs_byte_for_byte() -> None:
