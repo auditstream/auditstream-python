@@ -47,6 +47,27 @@ def test_a_prepared_tagged_statement_fails(tmp_path: Path, line: str) -> None:
     assert scan(tmp_path, UNNAMED + line + "\n") == 1
 
 
+# Extended protocol: psycopg 3 sends SQL text as an unnamed extended-protocol execution, so a
+# SQL-level PREPARE it sends is logged as `execute <unnamed>:`, never as `statement:`. The samples
+# are those of the local gate's self-test.
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "@@2026-12-04 10:00:01.000 UTC [1] LOG:  execute <unnamed>: "
+        "PREPARE p AS SELECT 1 /*auditstream='x'*/\n",
+        "@@2026-12-04 10:00:01.000 UTC [1] LOG:  duration: 0.120 ms  execute <unnamed>: "
+        "/* leading */ prepare p as select 1\n  /*auditstream='x'*/\n",
+    ],
+)
+def test_a_tagged_prepare_in_an_unnamed_execution_fails(tmp_path: Path, entry: str) -> None:
+    assert scan(tmp_path, UNNAMED + entry) == 1
+
+
+def test_an_untagged_prepare_in_an_unnamed_execution_passes(tmp_path: Path) -> None:
+    entry = "@@2026-12-04 10:00:01.000 UTC [1] LOG:  execute <unnamed>: PREPARE q AS SELECT 1\n"
+    assert scan(tmp_path, UNNAMED + entry) == 0
+
+
 def test_unprepared_tagged_statements_pass(tmp_path: Path) -> None:
     other = "@@t [1] LOG:  execute _pg3_0: SELECT 1\n"
     simple = f"@@t [1] LOG:  statement: UPDATE t SET a = 1 /*{TAG}*/\n"
