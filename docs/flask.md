@@ -77,7 +77,17 @@ A request context pushed by hand (`app.test_request_context()`, or one pushed in
 gets its own scope, reset when the context is popped. If an application `teardown_request`
 function raises, Flask stops the teardown and that reset does not run.
 
-Work handed to another thread does not inherit the scope: submit `audit.bind(fn)`.
+Work that outlives the request's code runs under the scope current where it runs (see
+[Threads and pools](sqlalchemy.md#threads-and-pools)):
+
+- Submit work to an executor as `audit.bind(fn)`. With Python 3.14 `thread_inherit_context`
+  (the default of free-threaded builds), a worker thread keeps the scope of the request that
+  started it, and runs every unbound job of later requests as that request's actor.
+- Generator cleanup runs under the scope current where the generator is closed or collected,
+  which may be another request's: close such generators inside the request
+  (`contextlib.closing`).
+- Open a psycopg pool at startup, outside any scope, not lazily in the first request: its
+  workers keep the context they started in and run `configure` there.
 
 ## Async views
 

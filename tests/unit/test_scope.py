@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
+import subprocess
 import sys
 from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -197,14 +199,62 @@ def test_exit_out_of_order_raises_and_does_not_reset() -> None:
 # Threads and bind.
 
 
-def test_threads_run_under_the_scope_of_bind_and_without_one_otherwise() -> None:
-    with ThreadPoolExecutor(max_workers=2) as pool:
+# Python 3.14 `thread_inherit_context` (the default of free-threaded builds,
+# `PYTHON_THREAD_INHERIT_CONTEXT=1`): a new thread starts in a copy of the context of the thread
+# that started it. CI runs this module with it on too.
+INHERIT = bool(getattr(sys.flags, "thread_inherit_context", 0))
+
+
+def test_threads_run_under_the_scope_of_bind_and_otherwise_under_their_own_context() -> None:
+    """Unbound work runs under the context its worker thread started in: no scope by default,
+    the scope that was active at its start with `thread_inherit_context` (F-016)."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
         with audit.scope(ALICE):
-            for_alice = pool.submit(audit.bind(actor_id))
+            for_alice = pool.submit(audit.bind(actor_id))  # starts the worker, in alice's scope
             with audit.scope(BOB):
                 for_bob = pool.submit(audit.bind(actor_id))
         unbound = pool.submit(actor_id)
-        assert (for_alice.result(), for_bob.result(), unbound.result()) == ("alice", "bob", None)
+        nobody = pool.submit(audit.bind(actor_id))
+        results = (for_alice.result(), for_bob.result(), unbound.result(), nobody.result())
+    assert results == ("alice", "bob", "alice" if INHERIT else None, None)
+
+
+INHERITING_WORKER = """
+import sys, threading
+from auditstream import audit
+
+def actor_id():
+    scope = audit.current()
+    return None if scope is None else scope.actor.id
+
+seen = {}
+nobody = audit.bind(lambda: seen.setdefault("bound", actor_id()))
+with audit.scope({"type": "user", "id": "alice"}):
+    worker = threading.Thread(target=lambda: (seen.setdefault("unbound", actor_id()), nobody()))
+    worker.start()
+worker.join()
+print(getattr(sys.flags, "thread_inherit_context", 0), seen["unbound"], seen["bound"])
+"""
+
+
+def test_bind_outside_any_scope_runs_with_no_scope_in_a_thread_that_inherited_one() -> None:
+    """F-016: `audit.bind` called outside any scope is an explicit "no actor", also in a worker
+    thread that inherited a scope (`PYTHON_THREAD_INHERIT_CONTEXT=1`). Before 3.14 the option
+    does not exist and the thread inherits nothing."""
+    env = {**os.environ, "PYTHON_THREAD_INHERIT_CONTEXT": "1"}
+    child = subprocess.run(
+        [sys.executable, "-c", INHERITING_WORKER],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert child.returncode == 0, child.stderr
+    if sys.version_info >= (3, 14):
+        assert child.stdout.split() == ["1", "alice", "None"]
+    else:
+        assert child.stdout.split() == ["0", "None", "None"]
 
 
 def test_bind_without_a_scope_is_an_explicit_no_actor() -> None:

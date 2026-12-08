@@ -57,10 +57,32 @@ statement per page. Statements from different threads are never batched together
 
 ## Threads and pools
 
-`contextvars` do not cross into new threads. Work handed to a `ThreadPoolExecutor` runs outside
-the scope unless it is wrapped: `executor.submit(audit.bind(fn))` runs `fn` under the scope
-active when `bind` is called (or under no scope, if none was). Threads sharing one pooled engine
-each keep their own actor: a connection carries no actor from one checkout to the next.
+Work that runs after the scope it came from, or in another thread, gets the scope current where
+it runs, not the one it was created under. Three cases need care.
+
+Executor work needs `audit.bind`. A thread runs under the `contextvars` context it started in.
+By default that context is empty, with no scope. With Python 3.14 `thread_inherit_context` (the
+default of free-threaded builds; `-X thread_inherit_context=1` or
+`PYTHON_THREAD_INHERIT_CONTEXT=1` elsewhere), a new thread starts in a copy of the context of
+the code that started it, and keeps it for its whole life: a `ThreadPoolExecutor`, or asyncio's
+default executor (`loop.run_in_executor(None, ...)`), whose worker thread started in alice's
+request runs every later unbound job as alice, whichever request submitted it.
+`executor.submit(audit.bind(fn))` runs `fn` under the scope active when `bind` is called, or
+under no scope if none was, whatever the worker inherited. `asyncio.to_thread` copies the
+caller's context and needs nothing more. Threads sharing one pooled engine each keep their own
+actor: a connection carries no actor from one checkout to the next.
+
+Generator cleanup runs under the scope current where the generator is closed or collected. A
+generator whose `finally` writes, dropped in alice's request and collected during bob's, writes
+as bob; asyncio finalizes an abandoned async generator in the context current when it is
+collected. Close such generators inside the scope: `contextlib.closing` or
+`contextlib.aclosing`.
+
+Open a psycopg pool (`psycopg_pool`) at startup, outside any scope. `AsyncConnectionPool.open()`
+starts its worker tasks in the current context, and `ConnectionPool` its worker threads, which
+inherit that context with `thread_inherit_context`. Every connection the pool opens later runs
+its `configure` callback there: a pool opened lazily inside a request runs `configure` as that
+request's actor for the life of the pool.
 
 ## Existing tags
 

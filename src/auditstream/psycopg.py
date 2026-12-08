@@ -26,6 +26,10 @@ constructed directly (`ClientCursor(conn)`, `AsyncClientCursor(conn)`, `Cursor(c
 connection that `instrument()` configured: a pool keeps that factory for later borrowers, so a
 pool takes `connection_class=AuditConnection`, whose setter audits it.
 
+Open a pool at startup, outside any scope: its worker tasks or threads keep the context it was
+opened in and run `configure` there for every later connection (worker threads inherit it with
+Python 3.14 `thread_inherit_context`).
+
 Template strings (Python 3.14, psycopg 3.3 or newer): psycopg converts the template as it would
 without Auditstream, and the SQL text that results is tagged; its parameters are sent unchanged.
 """

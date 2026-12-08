@@ -81,12 +81,23 @@ class ScopeManager:
     function.
 
     Work deferred past the block or the call (lazy iterators, callbacks, futures, threads) runs
-    outside the scope: use `audit.bind`, or `with` inside that work. Inside a generator (sync or
-    async), never keep a scope open across a `yield`: the generator shares its consumer's
-    context, so the consumer's statements would carry the generator's actor. An instance is not
-    meant to be shared between threads or tasks, nor entered again while one of its decorated
-    calls runs (rule 4 compares by identity); the decorator form is safe across threads, as each
-    call activates anew.
+    under the scope current where it runs, not this one, and that may be another request's: use
+    `audit.bind`, or `with` inside that work. Three cases:
+
+    - A thread runs under the context it started in: empty by default, but with Python 3.14
+      `thread_inherit_context` (the default of free-threaded builds) a copy of its starter's, kept
+      for its life. An executor's worker started in alice's scope runs every unbound job as
+      alice: submit `audit.bind(fn)`.
+    - Generator cleanup (`finally`, `with` exits) runs under the scope current where the
+      generator is closed or collected: close it inside the scope (`contextlib.closing`).
+    - A psycopg pool's workers keep the context the pool was opened in, and run `configure`
+      there: open the pool at startup, outside any scope.
+
+    Inside a generator (sync or async), never keep a scope open across a `yield`: the generator
+    shares its consumer's context, so the consumer's statements would carry the generator's
+    actor. An instance is not meant to be shared between threads or tasks, nor entered again
+    while one of its decorated calls runs (rule 4 compares by identity); the decorator form is
+    safe across threads, as each call activates anew.
     """
 
     __slots__ = ("_scope", "_token")
@@ -142,7 +153,8 @@ class Audit:
 
     def bind(self, fn: Callable[P, R]) -> Callable[P, R]:
         """`fn`, to run later (in a thread, a callback) under the scope active now, which may be
-        `None`, an explicit "no actor"."""
+        `None`, an explicit "no actor", whatever scope the thread that runs it inherited (Python
+        3.14 `thread_inherit_context`). Required for executor work."""
         return _wrap(_current.get(), fn)
 
     def set_config_value(self, scope: Scope | None = None) -> str:

@@ -11,14 +11,21 @@ pool ran under the wrong actor; tagged prepared statements leaked) and GHSA-8x7w
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
+import os
 import random
+import subprocess
+import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
+import psycopg
 import pytest
+from psycopg import AsyncConnection
 from psycopg2 import extras
 from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
@@ -288,3 +295,242 @@ def test_executemany_while_another_thread_uses_the_connection(database: Database
         assert untagged[0] > 0
         assert db.misattributed(conn, run, 200 + 40 + 2, full_actor) == []
         conn.rollback()
+
+
+# Work that inherits a scope it did not open (item 308-9). Each case writes the actor the docs
+# say it gets: docs/sqlalchemy.md "Threads and pools", docs/flask.md and `audit.bind`.
+
+INHERIT = bool(getattr(sys.flags, "thread_inherit_context", 0))
+
+EXECUTOR_CHILD = r"""
+import asyncio, sys
+from concurrent.futures import ThreadPoolExecutor
+from psycopg_pool import ConnectionPool
+from auditstream import audit
+from auditstream.psycopg import AuditConnection
+
+dsn, run = sys.argv[1], sys.argv[2]
+inherit = bool(getattr(sys.flags, "thread_inherit_context", 0))
+INSERT = "INSERT INTO note (run, writer, body) VALUES (%s, %s, 'x')"
+pool = ConnectionPool(dsn, min_size=1, max_size=2, connection_class=AuditConnection, open=True)
+
+def write(writer):
+    with pool.connection() as conn:
+        conn.execute(INSERT, (run, writer))
+
+def user(name):
+    return {"type": "user", "id": name}
+
+creator = "alice" if inherit else None  # the scope the worker thread started in, if inherited
+executor = ThreadPoolExecutor(max_workers=1)  # module-level, shared by every request
+with audit.scope(user("alice")):  # alice's request is the first to use it
+    executor.submit(audit.bind(write), "alice").result()
+executor.submit(write, creator).result()  # a request with no scope, unbound
+executor.submit(audit.bind(write), None).result()  # bound outside any scope: no actor
+with audit.scope(user("bob")):
+    executor.submit(write, creator).result()  # unbound
+    executor.submit(audit.bind(write), "bob").result()
+executor.shutdown()
+
+async def main():
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    first = "carol" if inherit else None
+    async with audit.scope(user("carol")):
+        await loop.run_in_executor(None, write, first)  # starts the worker, in carol's scope
+    async with audit.scope(user("dave")):
+        await loop.run_in_executor(None, write, first)
+        await loop.run_in_executor(None, audit.bind(write), "dave")
+        await asyncio.to_thread(write, "dave")  # to_thread copies the caller's context
+    await loop.run_in_executor(None, write, first)
+    await loop.run_in_executor(None, audit.bind(write), None)
+
+asyncio.run(main())
+pool.close()
+print(int(inherit))
+"""
+
+
+@pytest.mark.parametrize("inherit", ["0", "1"])
+def test_f016_unbound_executor_work_runs_in_the_context_its_worker_thread_started_in(
+    database: Database, inherit: str
+) -> None:
+    """Audit proof F-016: with Python 3.14 `thread_inherit_context` (the default of free-threaded
+    builds), a worker thread keeps a copy of the context it started in, so unbound executor work
+    records the actor of the request that started the worker. `audit.bind` gives every job its
+    caller's actor, or none when it is called outside any scope. The child interpreter runs with
+    the option on or off; before 3.14 it does not exist and the child inherits nothing."""
+    run = str(uuid.uuid4())
+    option = f"thread_inherit_context={inherit}"
+    child = subprocess.run(
+        [sys.executable, "-X", option, "-c", EXECUTOR_CHILD, database.dsn, run],
+        env={**os.environ, "PYTHON_THREAD_INHERIT_CONTEXT": inherit},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.strip() == (inherit if sys.version_info >= (3, 14) else "0")
+    with db.connect() as conn:
+        assert db.misattributed(conn, run, 11, full_actor) == []
+
+
+@pytest.mark.parametrize("closed", ["by the cycle collector", "by its last reference", "inside"])
+def test_f018_generator_cleanup_runs_under_the_scope_where_it_is_closed(
+    database: Database, closed: str
+) -> None:
+    """Audit proof F-018: alice's request advances a generator whose `finally` writes, and
+    drops it. Its cleanup runs where the generator is closed or collected: here inside bob's
+    scope, so it records bob. Closed inside alice's scope (`contextlib.closing`), it records
+    alice."""
+    run = str(uuid.uuid4())
+    with AuditConnection.connect(database.dsn, autocommit=True) as conn:
+
+        def lazy_export(writer: str) -> Iterator[None]:
+            try:
+                yield
+            finally:
+                conn.execute(INSERT, (run, writer))  # e.g. release a lock row
+
+        gc.disable()
+        try:
+            with audit.scope(full_actor("alice")):
+                if closed == "inside":
+                    with contextlib.closing(lazy_export("alice")) as export:
+                        next(export)
+                else:
+                    export = lazy_export("bob")
+                    next(export)
+                    if closed == "by the cycle collector":
+                        holder: list[Any] = [export]
+                        holder.append(holder)  # a reference cycle, as a stopped request leaves
+                        del holder, export
+            with audit.scope(full_actor("bob")):
+                if closed == "by the cycle collector":
+                    gc.collect()  # any allocation in bob's request can trigger it
+                elif closed == "by its last reference":
+                    del export
+        finally:
+            gc.enable()
+    with db.connect() as check:
+        assert db.misattributed(check, run, 1, full_actor) == []
+
+
+@pytest.mark.parametrize("closed", ["by the event loop", "inside"])
+def test_f018_async_generator_cleanup_runs_under_the_scope_where_it_is_closed(
+    database: Database, closed: str
+) -> None:
+    """Audit proof F-018, asyncio: the event loop's hook finalizes an abandoned async generator
+    in the context current when it is collected, here bob's task. Closed inside alice's scope
+    (`contextlib.aclosing`), its cleanup records alice."""
+    run = str(uuid.uuid4())
+
+    async def main() -> None:
+        conn = await AsyncAuditConnection.connect(database.dsn, autocommit=True)
+        async with conn:
+
+            async def lazy_export(writer: str) -> AsyncIterator[None]:
+                try:
+                    yield
+                finally:
+                    await conn.execute(INSERT, (run, writer))
+
+            async def alice() -> None:
+                async with audit.scope(full_actor("alice")):
+                    if closed == "inside":
+                        async with contextlib.aclosing(lazy_export("alice")) as export:
+                            await anext(export)
+                    else:
+                        export = lazy_export("bob")
+                        await anext(export)
+                        holder: list[Any] = [export]
+                        holder.append(holder)
+
+            async def bob() -> None:
+                async with audit.scope(full_actor("bob")):
+                    gc.collect()
+                    for _ in range(10):
+                        await asyncio.sleep(0.01)
+
+            gc.disable()
+            try:
+                await asyncio.create_task(alice())
+                await asyncio.create_task(bob())
+            finally:
+                gc.enable()
+
+    asyncio.run(main())
+    with db.connect() as check:
+        assert db.misattributed(check, run, 1, full_actor) == []
+
+
+@pytest.mark.parametrize("opened", ["inside a scope", "at startup"])
+def test_f020_async_pool_runs_configure_under_the_scope_it_was_opened_in(
+    database: Database, opened: str
+) -> None:
+    """Audit proof F-020: `AsyncConnectionPool.open()` starts its worker tasks in the current
+    context, and every connection opened later runs `configure` there: under alice's scope when
+    her request opened the pool, even while bob's request makes it grow. Opened at startup,
+    outside any scope, `configure` runs with no actor."""
+    run = str(uuid.uuid4())
+    writer = "alice" if opened == "inside a scope" else None
+
+    async def configure(conn: AsyncConnection[Any]) -> None:
+        await conn.execute(INSERT, (run, writer))
+        await conn.commit()
+
+    async def main() -> None:
+        pool = AsyncConnectionPool(
+            database.dsn,
+            min_size=1,
+            max_size=2,
+            connection_class=AsyncAuditConnection,
+            configure=configure,
+            open=False,
+        )
+        async with scope_of(full_actor("alice") if writer else None):
+            await pool.open(wait=True)
+        try:
+            async with audit.scope(full_actor("bob")), pool.connection(), pool.connection():
+                pass  # bob's request makes the pool grow
+        finally:
+            await pool.close()
+
+    asyncio.run(main())
+    with db.connect() as check:
+        assert db.misattributed(check, run, 2, full_actor) == []
+
+
+@pytest.mark.parametrize("opened", ["inside a scope", "at startup"])
+def test_f020_sync_pool_runs_configure_under_the_context_of_its_threads(
+    database: Database, opened: str
+) -> None:
+    """Audit proof F-020: `ConnectionPool` runs `configure` in its worker threads, which start
+    with no scope by default, and in the context of the code that opened the pool with
+    `thread_inherit_context`. Opened at startup, outside any scope, it runs with no actor either
+    way."""
+    run = str(uuid.uuid4())
+    writer = "alice" if opened == "inside a scope" and INHERIT else None
+
+    def configure(conn: psycopg.Connection[Any]) -> None:
+        conn.execute(INSERT, (run, writer))
+        conn.commit()
+
+    pool = ConnectionPool(
+        database.dsn,
+        min_size=1,
+        max_size=2,
+        connection_class=AuditConnection,
+        configure=configure,
+        open=False,
+    )
+    with scope_of(full_actor("alice") if opened == "inside a scope" else None):
+        pool.open(wait=True)
+    try:
+        with audit.scope(full_actor("bob")), pool.connection(), pool.connection():
+            pass  # bob's request makes the pool grow
+    finally:
+        pool.close()
+    with db.connect() as check:
+        assert db.misattributed(check, run, 2, full_actor) == []
