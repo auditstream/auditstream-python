@@ -109,3 +109,14 @@ def test_publish_job_installs_nothing() -> None:
     publish = _job_block(RELEASE.read_text(encoding="utf-8"), "publish")
     assert "run:" not in publish
     assert "uses: pypa/gh-action-pypi-publish@" in publish
+
+
+def test_the_wheel_job_runs_the_smoke_tests_with_the_extras_installed() -> None:
+    # The core is checked on the bare wheel (no driver importable); the smoke tests then import
+    # `auditstream.flask`, so the wheel's extras are installed before them, as the local gate does.
+    wheel = _jobs(CI.read_text(encoding="utf-8"))["wheel"]
+    bare = wheel.index("find_spec('psycopg') is not None")
+    extras = wheel.index('"auditstream[$extras] @ file://$wheel"')
+    smoke = wheel.index("name: Smoke tests on the installed wheel")
+    assert "get_all('Provides-Extra')" in wheel
+    assert bare < extras < smoke

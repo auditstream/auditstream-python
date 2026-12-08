@@ -330,9 +330,9 @@ def _dispatch_with_scope(dispatch: Callable[[], Any]) -> Callable[[], Any]:
 def _set_scope(settings: _Settings, actor: Actor | Mapping[str, object] | None) -> None:
     if _middleware_request.get() is request_ctx.request:
         # The request the middleware started, in its own context: no scope to reset, and the
-        # scope stays for the response iterable, up to close().
-        if actor is not None:
-            _current.set(_build(settings, actor))
+        # scope stays for the response iterable, up to close(). Without an actor the scope is
+        # cleared, as on the manual path: a hook run again must not keep an earlier actor (S-092).
+        _current.set(None if actor is None else _build(settings, actor))
         return
     # A request context pushed by hand (a test_request_context, or one inside a request): its
     # scope, or its lack of one, is reset by its teardown, as it would outlive it in the
