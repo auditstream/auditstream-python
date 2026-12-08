@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import psycopg
@@ -534,3 +535,108 @@ def test_f020_sync_pool_runs_configure_under_the_context_of_its_threads(
         pool.close()
     with db.connect() as check:
         assert db.misattributed(check, run, 2, full_actor) == []
+
+
+def test_failed_reverse_order_exit_leaves_no_scope_in_a_reused_thread(database: Database) -> None:
+    """Audit proof F-017: a bound job keeps a generator that holds a scope across a `yield` (the
+    documented misuse), so its wrapper raises `scopes must exit in reverse order`. A later
+    unbound job of the same worker thread must still record no actor."""
+    run = str(uuid.uuid4())
+    kept: list[Iterator[None]] = []
+
+    def paginator() -> Iterator[None]:
+        with audit.scope(full_actor("alice")):
+            yield
+
+    def job() -> None:
+        page = paginator()
+        next(page)
+        kept.append(page)
+
+    def unbound_write() -> None:
+        with AuditConnection.connect(database.dsn, autocommit=True) as conn:
+            conn.execute(INSERT, (run, None))
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with pytest.raises(RuntimeError, match="reverse order"):
+            executor.submit(audit.bind(job)).result()
+        executor.submit(unbound_write).result()
+        with db.connect() as conn:
+            assert db.misattributed(conn, run, 1, full_actor) == []
+        with pytest.raises(RuntimeError, match="reverse order"):  # its exit is out of order too
+            executor.submit(kept.pop().close).result()
+        executor.submit(unbound_write).result()
+    with db.connect() as conn:
+        assert db.misattributed(conn, run, 2, full_actor) == []
+
+
+def test_a_late_misordered_exit_leaves_another_jobs_live_scope_alone(database: Database) -> None:
+    """F-017 review: a failed job bound under bob keeps a generator holding alice's scope.
+    Closing it later inside carol's job must not bring bob back: carol's writes are carol's."""
+    run = str(uuid.uuid4())
+    kept: list[Iterator[None]] = []
+
+    def paginator() -> Iterator[None]:
+        with audit.scope(full_actor("alice")):
+            yield
+
+    def buggy() -> None:
+        page = paginator()
+        next(page)
+        kept.append(page)
+
+    def carol_job() -> None:
+        with AuditConnection.connect(database.dsn, autocommit=True) as conn:
+            conn.execute(INSERT, (run, "carol"))
+            with pytest.raises(RuntimeError, match="reverse order"):
+                kept.pop().close()  # as a finalizer would, when carol drops the cached page
+            conn.execute(INSERT, (run, "carol"))
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with audit.scope(full_actor("bob")):
+            for_bob = audit.bind(buggy)
+        with pytest.raises(RuntimeError, match="reverse order"):
+            executor.submit(for_bob).result()
+        with audit.scope(full_actor("carol")):
+            for_carol = audit.bind(carol_job)
+        executor.submit(for_carol).result()
+    with db.connect() as conn:
+        assert db.misattributed(conn, run, 2, full_actor) == []
+
+
+def test_a_generator_leaked_unbound_closed_inside_another_jobs_with_leaves_it_alone(
+    database: Database,
+) -> None:
+    """F-017 review round 3: unbound jobs leak generators holding bob's, then alice's scope (the
+    documented misuse). Closing alice's inside a later job's own `with audit.scope(carol)` must
+    not bring bob back: rule 4 raises and resets nothing, and carol's writes are carol's."""
+    run = str(uuid.uuid4())
+    kept: list[Iterator[None]] = []
+
+    def leak(actor: str) -> None:
+        def paginator() -> Iterator[None]:
+            with audit.scope(full_actor(actor)):
+                yield
+
+        page = paginator()
+        next(page)
+        kept.append(page)
+
+    def carol_job() -> None:
+        with (
+            audit.scope(full_actor("carol")),
+            AuditConnection.connect(database.dsn, autocommit=True) as conn,
+        ):
+            conn.execute(INSERT, (run, "carol"))
+            with pytest.raises(RuntimeError, match="reverse order"):
+                kept.pop().close()  # as a finalizer would, when carol drops the cached page
+            conn.execute(INSERT, (run, "carol"))
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        executor.submit(leak, "bob").result()
+        executor.submit(leak, "alice").result()
+        executor.submit(carol_job).result()
+        with pytest.raises(RuntimeError, match="reverse order"):
+            executor.submit(kept.pop().close).result()
+    with db.connect() as conn:
+        assert db.misattributed(conn, run, 2, full_actor) == []

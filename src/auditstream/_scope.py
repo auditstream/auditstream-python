@@ -24,10 +24,23 @@ SET_CONFIG_SQL: Final = "SELECT pg_catalog.set_config('auditstream.actor', %s, t
 parameter, inside an explicit transaction. It takes precedence over the comment."""
 
 
-def _exit(scope: Scope | None, token: Token[Scope | None]) -> None:
-    if _current.get() is not scope:
-        raise RuntimeError("scopes must exit in reverse order")
-    _current.reset(token)
+def _exit(scope: Scope | None, token: Token[Scope | None], *, unwind: bool = False) -> None:
+    """Rule 4 (DESIGN 1.3): a manager that is not the innermost scope raises and does not reset.
+    Its token's old value may be a scope that exited since, and the current one may be a live,
+    correct scope: a kept generator closed late inside another job's `with` must leave it alone
+    (test_a_generator_leaked_unbound_closed_inside_another_jobs_with_leaves_it_alone). Without
+    the bookkeeping DESIGN 1.3 excludes, no exit can tell a leaked scope from a live one.
+
+    With `unwind`, for the call boundary of `_wrap` only (308-15, F-017, whose gap is that
+    bind's wrapper left the scope in a pooled thread past the job), it first resets its own
+    token, set by the same call: that restores the value current when the call began, so a
+    misuse inside the call never outlives it in a reused thread."""
+    if _current.get() is scope:
+        _current.reset(token)
+        return
+    if unwind:
+        _current.reset(token)
+    raise RuntimeError("scopes must exit in reverse order")
 
 
 def _deferred(value: object) -> bool:
@@ -52,7 +65,7 @@ def _wrap(scope: Scope | None, fn: Callable[P, R]) -> Callable[P, R]:
             try:
                 return await run(*args, **kwargs)
             finally:
-                _exit(scope, token)
+                _exit(scope, token, unwind=True)
 
         return cast(Callable[P, R], run_async)
 
@@ -62,12 +75,14 @@ def _wrap(scope: Scope | None, fn: Callable[P, R]) -> Callable[P, R]:
         try:
             result = fn(*args, **kwargs)
         finally:
-            _exit(scope, token)
+            _exit(scope, token, unwind=True)
         if _deferred(result):
             if inspect.iscoroutine(result) or inspect.isgenerator(result):
                 result.close()
+            # A callable object has no `__qualname__` of its own (F-021): name its class.
+            name = getattr(fn, "__qualname__", type(fn).__qualname__)
             raise TypeError(
-                f"{fn.__qualname__} returned {type(result).__name__}, which would run "
+                f"{name} returned {type(result).__name__}, which would run "
                 "outside the scope: use `async def`, or `with` inside the function"
             )
         return result
@@ -98,6 +113,13 @@ class ScopeManager:
     actor. An instance is not meant to be shared between threads or tasks, nor entered again
     while one of its decorated calls runs (rule 4 compares by identity); the decorator form is
     safe across threads, as each call activates anew.
+
+    Exiting while another scope opened after this one is still active raises
+    `RuntimeError("scopes must exit in reverse order")` and resets nothing (rule 4). A call
+    decorated or bound with `audit.bind` that ends with such a scope still open raises the same
+    error after restoring its caller's scope, so the misuse never outlives the call. A job's own
+    `with` exited out of order in a pooled or long-lived thread leaves the scope opened above it
+    current in that thread (DESIGN section 9 item 15): submit jobs through `audit.bind`.
     """
 
     __slots__ = ("_scope", "_token")
