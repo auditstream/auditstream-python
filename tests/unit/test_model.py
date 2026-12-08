@@ -227,7 +227,7 @@ def test_deep_nesting_is_too_large_without_recursing_forever() -> None:
     value: list[Any] = []
     for _ in range(5000):
         value = [value]
-    with pytest.raises(PayloadTooLargeError, match="nested more than 256 levels"):
+    with pytest.raises(PayloadTooLargeError, match="longer than 512 UTF-8 bytes"):
         Actor.user("u", extra={"x": value})
     cycle: list[Any] = []
     cycle.append(cycle)
@@ -268,9 +268,9 @@ def test_unknown_keys_sort_by_utf16_code_units() -> None:
     assert order == ["10", "9", "B", "_", "a", "b", "é", "\U0001f600", "￿"]
 
 
-def test_nested_objects_keep_their_order() -> None:
+def test_nested_objects_sort_their_keys() -> None:
     actor = Actor.user("u", extra={"x": {"b": 1, "a": 2}})
-    assert Scope.build(actor).json == '{"type":"user","id":"u","x":{"b":1,"a":2}}'
+    assert Scope.build(actor).json == '{"type":"user","id":"u","x":{"a":2,"b":1}}'
 
 
 def test_strings_are_raw_utf8_and_escaped_as_json_stringify_does() -> None:
@@ -505,14 +505,14 @@ NESTING_PLACEMENTS: dict[str, Any] = {
 
 @pytest.mark.parametrize("placement", NESTING_PLACEMENTS)
 @pytest.mark.parametrize("container", ["object", "list"])
-def test_extra_nesting_limit_is_exactly_256_levels(container: str, placement: str) -> None:
-    # F-068: `extra={"n": v}` puts `v` at level 1, so 255 containers put the number at level 256,
-    # the deepest allowed; one more is too deep, before any serialization. (A scope of the
-    # 255-level value is over 512 bytes, so the boundary is checked on the model.)
+def test_extra_nesting_is_bounded_by_the_byte_budget(container: str, placement: str) -> None:
+    # F-068: deep nesting of objects and lists is refused in every placement, before any
+    # serialization. Since F-005 the byte budget does it: each level costs at least two bytes,
+    # so 255 levels, which 308-21 accepted on the model, can never fit in 512 bytes.
     build = NESTING_PLACEMENTS[placement]
-    build(nested(container, 255))
-    with pytest.raises(PayloadTooLargeError, match="nested more than 256 levels"):
-        build(nested(container, 256))
+    build(nested(container, 50))
+    with pytest.raises(PayloadTooLargeError, match="longer than 512 UTF-8 bytes"):
+        build(nested(container, 255))
 
 
 def test_deep_object_nesting_is_an_auditstream_error() -> None:
@@ -667,3 +667,162 @@ def test_readme_states_the_numbers_rule_for_unknown_keys() -> None:
 
 def flat(text: str) -> str:
     return " ".join(text.split())
+
+
+# Order of checks (F-055)
+
+
+TS_ORDER_CASES: list[Any] = [
+    # (payload, code the TypeScript SDK raises): serializeCanonicalPayload checks the shapes of
+    # type, id, tenant, onBehalfOf and the context first, then the contents (known actor part,
+    # context, actor's unknown keys), then the size. Review of 308-23.
+    ({"type": "user", "id": "u", "x": "\x00", "context": 5}, "INVALID_CONTEXT"),
+    ({"type": "user", "id": "u", "x": {"y": "\x00"}, "context": "s"}, "INVALID_CONTEXT"),
+    ({"type": "user", "id": "x" * 600, "context": 5}, "INVALID_CONTEXT"),
+    ({"type": "user", "id": "u", "x": "y" * 600, "context": 5}, "INVALID_CONTEXT"),
+    ({"type": "nope", "id": "u", **{f"k{i}": 0 for i in range(200)}}, "INVALID_ACTOR"),
+    ({"type": "user", "id": "\x00", "context": 5}, "INVALID_CONTEXT"),
+    ({"type": "user", "id": "u", "tenant": "", "context": 5}, "INVALID_ACTOR"),
+    ({"type": "user", "id": "u", "onBehalfOf": {"id": "p"}, "context": 5}, "INVALID_ACTOR"),
+    ({"type": "user", "id": "u", "context": {"requestId": 1}, "x": "\x00"}, "INVALID_CONTEXT"),
+    ({"type": "user", "id": "\x00", "context": {"requestId": "\x00"}}, "INVALID_ACTOR"),
+    (
+        {
+            "type": "user",
+            "id": "u",
+            "onBehalfOf": {"type": "user", "id": "\x00"},
+            "context": {"requestId": "\x00"},
+        },
+        "INVALID_ACTOR",
+    ),
+    ({"type": "user", "id": "u", "context": {"requestId": "\x00"}, "x": "\x00"}, "INVALID_CONTEXT"),
+    ({"type": "user", "id": "x" * 600, "context": {"requestId": "r"}}, "PAYLOAD_TOO_LARGE"),
+]
+
+
+@pytest.mark.parametrize(("payload", "code"), TS_ORDER_CASES)
+def test_f055_checks_follow_the_typescript_order(payload: dict[str, Any], code: str) -> None:
+    with pytest.raises(AuditstreamError) as raised:
+        Scope.from_payload(payload)
+    assert raised.value.code == code
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"type": "nope", "id": "u", "context": 5},
+        {"onBehalfOf": None, "context": None},
+        {"id": "u", "context": None},
+        {"type": "user", "id": "", "context": []},
+    ],
+    ids=["bad-type-int-context", "null-on-behalf-of-null-context", "no-type", "empty-id"],
+)
+def test_f055_doubly_invalid_payload_reports_the_actor_first(payload: dict[str, Any]) -> None:
+    # F-055: the TypeScript SDK's serializeCanonicalPayload validates the actor, then the context.
+    with pytest.raises(InvalidActorError) as raised:
+        Scope.from_payload(payload)
+    assert raised.value.code == "INVALID_ACTOR"
+
+
+# Canonical order at every level (F-015)
+
+
+def test_f015_equal_actors_have_equal_tags() -> None:
+    first = Actor.user("u", extra={"meta": {"b": 1, "a": [{"d": 0, "c": 0}]}})
+    second = Actor.user("u", extra={"meta": {"a": [{"c": 0, "d": 0}], "b": 1}})
+    assert first == second
+    assert Scope.build(first).encoded == Scope.build(second).encoded
+
+
+def test_f015_canonical_bytes_follow_the_spec_at_every_level() -> None:
+    # spec/transport.md, "Canonical JSON and base64url encoding": known keys in their fixed
+    # order, then unknown keys in lexicographic (UTF-16 code unit) order, nested objects of extra
+    # included. Not JSON.stringify's order, which puts integer-like keys first (DESIGN 9.4).
+    payload = {
+        "😀": 1,
+        "10": {"￿": 0, "😀": 0, "9": 0, "10": 0},
+        "9": 2,
+        "context": {"b": {"z": 0, "1": 0}, "a": 1, "requestId": "r"},
+        "onBehalfOf": {"x": {"b": 0, "a": 0}, "2": 0, "id": "p", "type": "user"},
+        "id": "u",
+        "type": "user",
+    }
+    expected = (
+        '{"type":"user","id":"u","onBehalfOf":{"type":"user","id":"p","2":0,"x":{"a":0,"b":0}},'
+        '"context":{"requestId":"r","a":1,"b":{"1":0,"z":0}},'
+        '"10":{"10":0,"9":0,"😀":0,"￿":0},"9":2,"😀":1}'
+    )
+    assert Scope.from_payload(payload).json.encode() == expected.encode()
+
+
+# Byte budget (F-005)
+
+F005_PEAK_LIMIT = 1_000_000  # bytes; the payload itself is at most 512
+
+
+@pytest.mark.parametrize(
+    "actor",
+    [
+        pytest.param(lambda: {"type": "user", "id": "x" * 50_000_000}, id="id-50M-chars"),
+        pytest.param(lambda: {"type": "user", "id": "a", "x": ["s"] * 1_000_000}, id="list-1M"),
+        pytest.param(
+            lambda: {"type": "user", "id": "a", "x": dict.fromkeys(map(str, range(10**6)))},
+            id="dict-1M",
+        ),
+        pytest.param(
+            lambda: {"type": "user", "id": "a"} | dict.fromkeys(map(str, range(10**6)), 0),
+            id="keys-1M",
+        ),
+        pytest.param(lambda: {"type": "user", "id": "a", "x" * 50_000_000: 0}, id="key-50M-chars"),
+    ],
+)
+@pytest.mark.parametrize("build", [Scope.build, Scope.from_payload], ids=["build", "from-payload"])
+def test_f005_oversized_actor_rejected_with_bounded_memory(actor: Any, build: Any) -> None:
+    # F-005: the limit is enforced while the value is validated, before any copy, JSON text or
+    # UTF-8 encoding that grows with the input.
+    import tracemalloc  # noqa: PLC0415
+
+    value = actor()
+    tracemalloc.start()
+    try:
+        with pytest.raises(PayloadTooLargeError):
+            build(value)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < F005_PEAK_LIMIT, f"peak extra allocation {peak} bytes before the rejection"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"x": [0] * 241},
+        {"x": [None] * 96},
+        {"x": [[]] * 160},
+        {"x": {str(key): {} for key in range(61)}},
+    ],
+    ids=["numbers", "nulls", "lists", "objects"],
+)
+def test_f005_budget_never_refuses_a_payload_that_fits(extra: dict[str, Any]) -> None:
+    # The budget charges each value at most its own JSON bytes, so 512 bytes still fit.
+    json_text = Scope.build(Actor.user("u", extra=extra)).json
+    assert len(json_text.encode()) <= 512
+
+
+@pytest.mark.parametrize(
+    "unit", ["a", "é", "\n", "😀"], ids=["ascii", "two-bytes", "escaped", "four-bytes"]
+)
+@pytest.mark.parametrize("placement", ["actor", "on-behalf-of", "context"])
+def test_f005_budget_never_refuses_exactly_512_bytes(placement: str, unit: str) -> None:
+    # The budget counts code points; UTF-8 and JSON escapes only make the text longer.
+    def scope(pad: str) -> Scope:
+        extra = {"k": pad}
+        if placement == "actor":
+            return Scope.build(Actor.user("u", extra=extra))
+        if placement == "on-behalf-of":
+            return Scope.build(Actor.user("u", on_behalf_of=Principal("user", "p", extra=extra)))
+        return Scope.build(Actor.user("u"), Context(extra=extra))
+
+    room = 512 - len(scope("").json.encode())
+    count, rest = divmod(room, len(json.dumps(unit, ensure_ascii=False).encode()) - 2)
+    assert len(scope(unit * count + "a" * rest).json.encode()) == 512
