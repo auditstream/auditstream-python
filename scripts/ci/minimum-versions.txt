@@ -1,0 +1,8 @@
+# The lowest versions the extras declare (pyproject.toml), which the minimum-versions job of
+# ci.yml installs over the lock file (F-031, F-043). Werkzeug is not an extra: 3.0.0 is the lowest
+# that Flask 3.0.0 accepts. tests/unit/test_minimum_versions.py keeps these pins on the floors.
+psycopg[binary]==3.3.0
+psycopg-binary==3.3.0
+sqlalchemy==2.0.30
+flask==3.0.0
+werkzeug==3.0.0
