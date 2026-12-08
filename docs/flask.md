@@ -39,10 +39,15 @@ given to `init_app` replace the constructor's for that app.
 
 - `actor(request)` returns an `Actor`, its JSON mapping, or `None` for a request without an
   actor. It runs in an app-level `before_request` function appended after those already
-  registered, so initialize `Auditstream` after the authentication extensions it reads. Flask
-  runs blueprint `before_request` functions after every app-level one: when the resolver
-  returned `None` there, it is called again just before the view, after the blueprint hooks,
-  and the scope opens then. So authentication in a blueprint hook gives the actor to the view.
+  registered, so initialize `Auditstream` after the authentication extensions it reads.
+  `before_request` functions registered before the extension, `request_started` receivers and
+  URL value preprocessors run before it, so their writes carry no actor. An authentication hook
+  that also updates `user.last_seen` records that write with no actor; open
+  `audit.scope(actor)` around such a write to attribute it. Flask runs blueprint
+  `before_request` functions after every app-level one: when the resolver returned `None`
+  there, it is called again just before the view, after the blueprint hooks, and the scope
+  opens then. So authentication in a blueprint hook gives the actor to the view, but every
+  blueprint `before_request` function, the authenticating one included, writes with no actor.
 - `context(request)` returns a `Context` or `None` (the default: nothing is recorded). It runs
   only when there is an actor. Pass client-supplied IDs through `safe_request_id`: an unsafe one
   would make the request fail.
@@ -89,12 +94,29 @@ with or without `stream_with_context`. Error handlers, `teardown_request` and
 `teardown_appcontext` functions run under it too.
 
 A request context pushed by hand (`app.test_request_context()`, or one pushed inside a request)
-gets its own scope, reset when the context is popped, after its `teardown_request` functions and
-the `teardown_appcontext` functions of the app context it pushed, so they run under it as on a
+runs no `before_request` function, so it opens no scope by itself (see
+[Outside requests](#outside-requests)). Once `app.preprocess_request()` runs in it, it gets its
+own scope, reset when the context is popped, after its `teardown_request` functions and the
+`teardown_appcontext` functions of the app context it pushed, so they run under it as on a
 served request. If an application teardown function raises, Flask stops the teardown and that
-reset does not run. A copy made with `copy_current_request_context` opens no scope and never
-resets the scope of the context it copies: the function runs under the scope current where it is
-called, so wrap it with `audit.bind` to hand it to another thread.
+reset does not run.
+
+A copy made with `copy_current_request_context` does not carry the scope. It opens no scope and
+never resets the scope of the context it copies: the function sees `flask.request`, but runs
+under the scope current where it is called. A new thread or greenlet starts with no scope, so
+its writes carry no actor. Bind the function inside the request, then copy it:
+
+```python
+from threading import Thread
+
+import gevent
+from flask import copy_current_request_context
+
+from auditstream import audit
+
+Thread(target=copy_current_request_context(audit.bind(send_receipt))).start()
+gevent.spawn(copy_current_request_context(audit.bind(send_receipt)))
+```
 
 Work that outlives the request's code runs under the scope current where it runs (see
 [Threads and pools](sqlalchemy.md#threads-and-pools)):
@@ -112,18 +134,48 @@ Work that outlives the request's code runs under the scope current where it runs
 
 Flask runs async views (`flask[async]`) through asgiref, which copies the request's context, so
 the view and the tasks it starts see the request's scope, with sync and async drivers alike.
+They run on the Werkzeug server and the gunicorn `sync` and `gthread` workers. Async views are
+not supported under the gevent worker: there asgiref hangs or fails ("You cannot use AsyncToSync
+in the same thread as an async event loop"), with or without Auditstream. Use sync views under
+gevent.
 
 ## Workers
 
 The Werkzeug server, gunicorn `sync`, `gthread` and `gevent` workers are supported: each request
 runs in its own context, threads are reused safely, and each greenlet has its own context.
-Under gevent:
+Async views are not supported under the gevent worker (see [Async views](#async-views)). Under
+gevent:
 
 - psycopg 3 detects gevent's patching when it is imported, so import it after the patching: do
   not use `gunicorn --preload` with an application that imports psycopg in the master, or set
   `PSYCOPG_WAIT_FUNC`.
 - psycopg2 needs `psycogreen`: call `psycogreen.gevent.patch_psycopg()` in each worker, for
   example in `create_app()` or a `post_fork` hook.
+
+## Outside requests
+
+The scope opens only for a request that Flask dispatches. CLI commands (`@app.cli.command`,
+`flask db upgrade`), scripts and background jobs that push `app.app_context()`, and an
+`app.test_request_context()` pushed by hand run no `before_request` function: their writes carry
+no actor. Open the scope yourself, with an actor of type `system` or `service`:
+
+```python
+from auditstream import Actor, audit
+
+
+@app.cli.command("close-stale-invoices")
+def close_stale_invoices():
+    with audit.scope(Actor.system("close-stale-invoices")):
+        close_invoices_older_than(days=90)
+
+
+with audit.scope(Actor.service("billing-worker")), app.app_context():
+    run_billing()
+```
+
+In a test, `app.test_client()` dispatches requests, so they get their scope. Under
+`app.test_request_context()`, call `app.preprocess_request()` to resolve the actor as a served
+request does, or open `audit.scope(...)` around the code under test.
 
 ## Flask-SQLAlchemy and Flask-Migrate
 
@@ -135,4 +187,5 @@ tagged" in [docs/sqlalchemy.md](sqlalchemy.md) for `SET_CONFIG_SQL`.
 
 `auditstream init --migrations alembic --table public.invoice --out migrations/versions` writes
 an Alembic revision next to Flask-Migrate's own, on its current head. `flask db upgrade` applies
-it; it runs outside any request, so its statements carry no actor.
+it; it runs outside any request, so its statements carry no actor (see
+[Outside requests](#outside-requests)).

@@ -12,6 +12,11 @@ TypeScript SDK got wrong; the views check that no tagged statement is prepared o
 
 Requests must overlap in the `gthread` and `gevent` workers, and never in `sync` ones: the
 `X-In-Flight` header of each response says how many requests its worker handled at that moment.
+
+An async view (`flask[async]`) takes 200 requests from 32 clients under the `sync` and `gthread`
+workers, half writing with the sync driver inside the coroutine, half in `asyncio.to_thread`
+(audit finding F-041). Not under gevent, where asgiref hangs or fails with or without the
+extension: docs/flask.md says async views are not supported there.
 """
 
 from __future__ import annotations
@@ -189,4 +194,35 @@ def test_concurrent_requests_record_their_own_actor(
         assert in_flight > 1, "no two requests overlapped in a worker"
     with db.connect() as conn:
         problems = db.misattributed(conn, run, expected_rows(), full_actor)
+    assert problems == []
+
+
+ASYNC_REQUESTS = 200
+ASYNC_CLIENTS = 32
+ASYNC_WORKERS = ("sync", "gthread")
+
+
+def async_how(request: int) -> str:
+    return ("sync", "to_thread")[request % 2]
+
+
+@pytest.mark.parametrize("driver", DRIVERS)
+@pytest.mark.parametrize("worker", ASYNC_WORKERS)
+def test_async_views_record_their_own_actor(database: Database, worker: str, driver: str) -> None:
+    run = str(uuid.uuid4())
+    with gunicorn(worker, driver, database) as port:
+
+        def send(request: int) -> tuple[int, str, int]:
+            writer = writer_of(request)
+            headers = {} if writer is None else {"X-Test-Actor": writer}
+            url = f"/async-notes/{run}?how={async_how(request)}"
+            return call(port, "POST", url, headers, timeout=30)
+
+        with ThreadPoolExecutor(ASYNC_CLIENTS) as executor:
+            responses = list(executor.map(send, range(ASYNC_REQUESTS)))
+
+    for request, (status, body, _) in enumerate(responses):
+        assert (status, body) == (200, "created"), f"request {request}"
+    with db.connect() as conn:
+        problems = db.misattributed(conn, run, ASYNC_REQUESTS, full_actor)
     assert problems == []
