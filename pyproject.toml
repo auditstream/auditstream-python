@@ -61,9 +61,17 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/auditstream"]
+# hatchling 1.33 (scripts/ci/build-constraints.txt) writes Metadata-Version 2.5 by default, which
+# the twine of the pinned publish action (release.yml) rejects; scripts/ci/check_dist.py checks it.
+core-metadata-version = "2.4"
 
 [tool.hatch.build.targets.sdist]
-include = ["src/auditstream", "tests", "README.md", "LICENSE"]
+# The library only (F-059, DESIGN.md 308-20 "or leaves out the tests"): the tests need the
+# repository (the pinned spec, the engine CLI, PostgreSQL, the CI scripts and workflows), so a
+# distributor runs them from a checkout of the tag, not from the sdist. Anchored, so that
+# examples/*/README.md does not ship.
+include = ["/src/auditstream", "/README.md", "/LICENSE"]
+core-metadata-version = "2.4"
 
 [tool.pytest.ini_options]
 minversion = "8.0"
