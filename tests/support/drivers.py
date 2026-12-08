@@ -112,3 +112,17 @@ def pool(driver: str, dsn: str, size: int) -> Any:
             open=False,
         )
     return Psycopg2Pool(dsn, size)
+
+
+def engine(driver: str, dsn: str, **kwargs: Any) -> Any:
+    """A SQLAlchemy engine of `driver` on `dsn`, not instrumented. psycopg 3 connections
+    prepare from the first execution, as those of `connect`."""
+    import sqlalchemy  # noqa: PLC0415
+    from psycopg.conninfo import conninfo_to_dict  # noqa: PLC0415
+
+    # The dialect calls `connect("", **connect_args)`: the DSN goes as keywords.
+    connect_args: dict[str, Any] = conninfo_to_dict(dsn)
+    if driver == "psycopg":
+        connect_args["prepare_threshold"] = 0
+    connect_args |= kwargs.pop("connect_args", {})
+    return sqlalchemy.create_engine(f"postgresql+{driver}://", connect_args=connect_args, **kwargs)
