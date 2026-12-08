@@ -1,14 +1,62 @@
 """The trailing comment transport of `spec/transport.md`.
 
-`encode` gives the unpadded base64url value of the `auditstream` key. The statement functions
-(`tag_sql`, `retag_sql`, `outgoing`, `decode_sql`, `is_tagged`) build on it.
+`encode` gives the unpadded base64url value of the `auditstream` key. `decode_sql` reads a
+statement as the database reader does. The statement functions (`tag_sql`, `retag_sql`,
+`outgoing`) build on them.
 """
 
 from __future__ import annotations
 
-from auditstream._model import Actor, Context, Scope
+import base64
+import json
+import re
+from decimal import Decimal
+from typing import Literal, NamedTuple, TypeAlias
 
-__all__ = ["encode"]
+from auditstream._lexer import TAIL_WINDOW
+from auditstream._model import ACTOR_TYPES, MAX_PAYLOAD_BYTES, Actor, Context, Scope
+from auditstream._sqlcommenter import find_tag
+
+__all__ = ["Decoded", "DecodedJSON", "decode_sql", "encode", "is_tagged"]
+
+# The longest unpadded base64url value of the `auditstream` key: `ceil(512 * 4 / 3)`.
+_MAX_ENCODED_CHARS = 683
+
+#: A JSON value as `decode_sql` returns it. Numbers with a fraction or an exponent are
+#: `Decimal`, so they keep the exact value that PostgreSQL's `jsonb` keeps (`1.50`, `1e400`):
+#: a `float` would round them or overflow to `inf`, and `decode_sql` must report what the
+#: reader records. It is `JSONValue` (DESIGN 1.6) plus `Decimal`, public so callers can
+#: annotate what they read; a deliberate deviation recorded in PROGRESS.md.
+DecodedJSON: TypeAlias = (
+    "str | int | Decimal | bool | list[DecodedJSON] | dict[str, DecodedJSON] | None"
+)
+
+
+class Decoded(NamedTuple):
+    """What a database reader records for a statement's trailing comment."""
+
+    #: The actor object without its `context`; `None` when absent or invalid.
+    actor: dict[str, DecodedJSON] | None
+    #: The `context` object of the payload; `None` when there is none.
+    context: dict[str, DecodedJSON] | None
+    #: `"comment"`, `"invalid"` (an `auditstream` key that is malformed), or `None` (no key).
+    actor_source: Literal["comment", "invalid"] | None
+
+
+_ABSENT = Decoded(None, None, None)
+_INVALID = Decoded(None, None, "invalid")
+
+#: `rtrim(…, E' \t\n\r\f\x0b;')` of the reader.
+_TRAILING = " \t\n\r\x0c\x0b;"
+_BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
+_CONTEXT_KEYS = ("requestId", "source", "ip", "userAgent")
+
+# The limits of PostgreSQL's `numeric`, which holds every number of a `jsonb` value
+# (`numeric.c`): an exponent below INT_MAX / 2, at most 16,383 digits after the point, and a
+# most significant digit at most 131,071 places before it. Ported from the TypeScript SDK.
+_PG_EXPONENT_LIMIT = 1_073_741_823
+_PG_MAX_DSCALE = 16_383
+_PG_MAX_MSD_POSITION = 131_071
 
 
 def encode(actor: Actor, context: Context | None = None) -> str:
@@ -16,3 +64,153 @@ def encode(actor: Actor, context: Context | None = None) -> str:
     ("Canonical JSON and base64url encoding"). Raises `InvalidActorError`,
     `InvalidContextError` or `PayloadTooLargeError`."""
     return Scope.build(actor, context).encoded
+
+
+class _Malformed(ValueError):
+    """The decoded payload is not a value that PostgreSQL's `::jsonb` accepts."""
+
+
+def _pg_number(token: str) -> Decimal:
+    """`parse_float`: a number with a fraction or an exponent, rejected outside `numeric`."""
+    mantissa, has_exponent, exponent_text = token.lower().partition("e")
+    exponent = int(exponent_text) if has_exponent else 0
+    if abs(exponent) >= _PG_EXPONENT_LIMIT:
+        raise _Malformed("exponent out of range")
+    whole, _, fraction = mantissa.lstrip("-").partition(".")
+    if max(0, len(fraction) - exponent) > _PG_MAX_DSCALE:
+        raise _Malformed("too many digits after the point")
+    digits = (whole + fraction).lstrip("0")
+    if digits and len(digits) - len(fraction) - 1 + exponent > _PG_MAX_MSD_POSITION:
+        raise _Malformed("too many digits before the point")
+    return Decimal(token)
+
+
+def _no_constant(name: str) -> DecodedJSON:
+    raise _Malformed(f"{name} is not JSON")
+
+
+def _check_text(value: str) -> None:
+    """PostgreSQL rejects `\\u0000` and an unpaired surrogate escape in `jsonb` text."""
+    if "\x00" in value or any("\ud800" <= ch <= "\udfff" for ch in value):
+        raise _Malformed("NUL or lone surrogate")
+
+
+def _check_value(value: DecodedJSON) -> None:
+    if isinstance(value, str):
+        _check_text(value)
+    elif isinstance(value, list):
+        for item in value:
+            _check_value(item)
+    # Objects were checked by their own hook call.
+
+
+def _object(pairs: list[tuple[str, DecodedJSON]]) -> dict[str, DecodedJSON]:
+    """`object_pairs_hook`: every key and value is checked, also those of a duplicate key
+    that the result drops. The last duplicate wins, as in `jsonb`."""
+    for key, value in pairs:
+        _check_text(key)
+        _check_value(value)
+    return dict(pairs)
+
+
+def _parse_json(text: str) -> DecodedJSON:
+    value: DecodedJSON = json.loads(
+        text, object_pairs_hook=_object, parse_float=_pg_number, parse_constant=_no_constant
+    )
+    _check_value(value)
+    return value
+
+
+def _non_empty_text(value: object) -> bool:
+    return isinstance(value, str) and value != ""
+
+
+def _optional_text(data: dict[str, DecodedJSON], key: str) -> bool:
+    return key not in data or _non_empty_text(data[key])
+
+
+def _valid_principal(value: object, nested: bool) -> bool:
+    """The checks of the reader for an actor (`nested=False`) or its `onBehalfOf`."""
+    if not isinstance(value, dict):
+        return False
+    kind = value.get("type")
+    if not (isinstance(kind, str) and kind in ACTOR_TYPES and _non_empty_text(value.get("id"))):
+        return False
+    if not _optional_text(value, "tenant"):
+        return False
+    if nested:
+        return "onBehalfOf" not in value
+    return "onBehalfOf" not in value or _valid_principal(value["onBehalfOf"], nested=True)
+
+
+def _payload_bytes(raw: str) -> bytes | None:
+    """The bytes of a raw `auditstream` value: 1 to 683 base64url characters, a length that
+    is not 1 modulo 4, at most 512 bytes once decoded."""
+    if not 1 <= len(raw) <= _MAX_ENCODED_CHARS or len(raw) % 4 == 1:
+        return None
+    if not _BASE64URL.fullmatch(raw):
+        return None
+    data = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+    return data if len(data) <= MAX_PAYLOAD_BYTES else None
+
+
+def _decode_payload(raw: str) -> Decoded:
+    """The value of a single `auditstream` key, checked as the reader checks it."""
+    data = _payload_bytes(raw)
+    if data is None:
+        return _INVALID
+    try:
+        # Strict UTF-8; a BOM stays in the text, and `json.loads` rejects it, as `::jsonb` does.
+        payload = _parse_json(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return _INVALID
+    if not isinstance(payload, dict) or not _valid_principal(payload, nested=False):
+        return _INVALID
+    if "context" not in payload:
+        return Decoded(payload, None, "comment")
+    context = payload.pop("context")
+    if isinstance(context, dict) and all(_optional_text(context, key) for key in _CONTEXT_KEYS):
+        return Decoded(payload, context, "comment")
+    return _INVALID
+
+
+def _trailing_comment_body(sql: str) -> str | None:
+    """Steps 1 and 2 of the reader extraction algorithm, as the engine's reader runs them: the
+    body of the final `/*…*/` of `right(sql, 4096)` whose body holds no `/` and whose `/*`
+    does not follow `*`, after trailing whitespace and `;`."""
+    tail = sql[-TAIL_WINDOW:].rstrip(_TRAILING)
+    if len(tail) < 4 or not tail.endswith("*/") or "auditstream='" not in tail:
+        return None
+    prefix = tail[:-2]
+    opening = prefix.rfind("/")
+    if opening == -1 or not prefix.startswith("/*", opening):
+        return None
+    before = prefix[opening - 1] if opening else sql[-TAIL_WINDOW - 1 : -TAIL_WINDOW]
+    if before == "*":
+        return None
+    return prefix[opening + 2 :]
+
+
+def decode_sql(sql: str) -> Decoded:
+    """What a database reader records for `sql` from its trailing comment
+    ("Reader extraction algorithm for comments"). Never raises.
+
+    A Python mirror of the engine's PostgreSQL reader, which is the authority. Like that
+    reader, it does not lex the whole statement: it reads the final block comment of the last
+    4,096 characters, even when that comment sits inside a `--` comment. That is why encoders
+    append after a line break when the statement ends inside one.
+    """
+    body = _trailing_comment_body(sql)
+    if body is None:
+        return _ABSENT
+    tag = find_tag(body)
+    if tag.kind == "absent":
+        return _ABSENT
+    if tag.value is None:
+        return _INVALID
+    return _decode_payload(tag.value)
+
+
+def is_tagged(sql: str) -> bool:
+    """`sql` ends with a comment that readers record as a valid actor."""
+    return decode_sql(sql).actor_source == "comment"
