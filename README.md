@@ -2,7 +2,9 @@
 
 Python SDK for [Auditstream](https://auditstream.dev), the audit trail engine for PostgreSQL.
 
-> **Status:** under development. Nothing is published to PyPI yet.
+> **Status:** 0.1, the first release. Until 1.0 the API may change between minor versions.
+> asyncpg, FastAPI and Django are planned; see the
+> [roadmap](https://auditstream.dev/docs/roadmap/#v04-python-sdk-and-siem-export).
 
 The SDK attributes every database write to the actor who made it. Inside an actor scope, each
 SQL statement carries the actor as a trailing sqlcommenter comment, as the
@@ -26,10 +28,11 @@ transaction mode.
      --table public.invoice --app-role app_user
    ```
 
-2. Install the SDK with the extra of your driver. The core has no dependencies.
+2. Install the SDK with the extra of your driver. The core has no dependencies. The package is
+   `auditstream-sdk` on PyPI and `auditstream` in Python.
 
    ```sh
-   pip install "auditstream[psycopg]"
+   pip install "auditstream-sdk[psycopg]"
    ```
 
 3. Run your writes inside an actor scope:
@@ -240,7 +243,7 @@ from auditstream.sqlalchemy import instrument_engine
 engine = instrument_engine(create_engine("postgresql+psycopg://app_user@localhost/app"))
 ```
 
-Synchronous engines on psycopg 3 or psycopg2 (`pip install "auditstream[sqlalchemy]"`): ORM
+Synchronous engines on psycopg 3 or psycopg2 (`pip install "auditstream-sdk[sqlalchemy]"`): ORM
 flushes, Core, savepoints and bulk operations carry the actor of the scope active when they run,
 so flush or commit inside the scope. See [docs/sqlalchemy.md](docs/sqlalchemy.md) and the
 runnable [example](examples/sqlalchemy/).
@@ -254,7 +257,7 @@ db.init_app(app)
 Auditstream(app, actor=lambda request: {"type": "user", "id": ...}, required=True, sqlalchemy=db)
 ```
 
-`pip install "auditstream[flask]"`: each request runs with the actor the resolver returns, up to
+`pip install "auditstream-sdk[flask]"`: each request runs with the actor the resolver returns, up to
 the end of its response, under the Werkzeug server and gunicorn `sync`, `gthread` and `gevent`
 workers, and in async views. `required=True` answers 401 without an actor. See
 [docs/flask.md](docs/flask.md) and the runnable [example](examples/flask/).

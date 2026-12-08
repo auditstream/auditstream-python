@@ -62,7 +62,7 @@ USR_7_TAG = "eyJ0eXBlIjoidXNlciIsImlkIjoidXNyXzcifQ"
 
 
 def test_the_package_is_the_installed_wheel_with_its_version() -> None:
-    dist = importlib.metadata.distribution("auditstream")
+    dist = importlib.metadata.distribution("auditstream-sdk")
     assert auditstream.__version__ == dist.version
     # The module imported is the one the wheel installed, not a source tree on the path.
     module_dir = Path(auditstream.__file__).resolve().parent
@@ -70,7 +70,7 @@ def test_the_package_is_the_installed_wheel_with_its_version() -> None:
 
 
 def test_py_typed_is_installed() -> None:
-    files = importlib.metadata.files("auditstream") or []
+    files = importlib.metadata.files("auditstream-sdk") or []
     assert "auditstream/py.typed" in {f.as_posix() for f in files}
     assert (Path(auditstream.__file__).parent / "py.typed").is_file()
 
@@ -100,7 +100,7 @@ def test_the_core_never_tries_to_import_a_driver() -> None:
 
 def test_the_flask_extension_comes_from_the_wheel_with_its_extra() -> None:
     """The gate installs the wheel with its extras; Flask comes from the `flask` extra."""
-    requires = importlib.metadata.requires("auditstream") or []
+    requires = importlib.metadata.requires("auditstream-sdk") or []
     assert any(
         r.startswith("flask") and "extra == 'flask'" in r.replace('"', "'") for r in requires
     ), requires

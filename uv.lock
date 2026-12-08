@@ -94,8 +94,8 @@ wheels = [
 ]
 
 [[package]]
-name = "auditstream"
-version = "0.0.0"
+name = "auditstream-sdk"
+version = "0.1.0"
 source = { editable = "." }
 
 [package.optional-dependencies]

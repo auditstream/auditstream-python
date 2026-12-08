@@ -1,6 +1,6 @@
 [project]
-name = "auditstream"
-version = "0.0.0"
+name = "auditstream-sdk"
+version = "0.1.0"
 description = "Python SDK for Auditstream, the audit trail engine for PostgreSQL"
 readme = "README.md"
 license = "MIT"
@@ -9,7 +9,7 @@ requires-python = ">=3.11"
 authors = [{ name = "Auditstream maintainers" }]
 keywords = ["audit", "audit-trail", "postgresql", "sqlcommenter"]
 classifiers = [
-  "Development Status :: 2 - Pre-Alpha",
+  "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
@@ -37,6 +37,7 @@ flask = ["flask>=3.0,<4"]
 Homepage = "https://auditstream.dev"
 Repository = "https://github.com/auditstream/auditstream-python"
 Specification = "https://github.com/auditstream/auditstream/tree/main/spec"
+Changelog = "https://github.com/auditstream/auditstream-python/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = [

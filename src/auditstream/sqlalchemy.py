@@ -31,7 +31,7 @@ try:
 except ImportError as error:
     raise ImportError(
         "auditstream.sqlalchemy needs SQLAlchemy 2.0.30 or newer: "
-        "pip install 'auditstream[sqlalchemy]'"
+        "pip install 'auditstream-sdk[sqlalchemy]'"
     ) from error
 
 from auditstream.errors import UnsupportedDriverError

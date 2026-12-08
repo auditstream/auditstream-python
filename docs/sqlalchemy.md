@@ -9,8 +9,8 @@ bulk operations are covered. A runnable example is in
 ## Install
 
 ```sh
-pip install "auditstream[sqlalchemy,psycopg]"   # psycopg 3
-pip install "auditstream[sqlalchemy]" psycopg2-binary   # or psycopg2 2.9 or newer
+pip install "auditstream-sdk[sqlalchemy,psycopg]"   # psycopg 3
+pip install "auditstream-sdk[sqlalchemy]" psycopg2-binary   # or psycopg2 2.9 or newer
 ```
 
 Synchronous engines on `postgresql+psycopg` and `postgresql+psycopg2` are supported. Other
