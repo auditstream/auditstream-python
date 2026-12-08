@@ -118,10 +118,10 @@ def kit_schema(root: Path) -> list[str]:
     return statements
 
 
-def capture_sql(dsn: str) -> str:
-    """The capture SQL that the engine CLI generates for the test tables (`--dry-run`)."""
+def capture_sql(dsn: str, tables: tuple[str, ...] = CAPTURED_TABLES) -> str:
+    """The capture SQL that the engine CLI generates for `tables` (`--dry-run`)."""
     command = [str(env.engine_bin()), "init", "--migrations", "sql", "--dry-run", "--quiet"]
-    for table in CAPTURED_TABLES:
+    for table in tables:
         command += ["--table", table]
     # The engine's own variables (AUDITSTREAM_DATABASE_URL, AUDITSTREAM_CONFIG, ...) would win
     # over DATABASE_URL and the flags, and an empty working directory means that no
