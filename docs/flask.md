@@ -70,12 +70,16 @@ def health():
 The extension wraps `app.wsgi_app`: each request runs in a fresh copy of the worker's
 `contextvars` context, with no scope, so it never inherits another request's actor. The scope
 lasts until the server closes the response: streamed responses write with the request's actor,
-with or without `stream_with_context`. Error handlers and `teardown_request` functions run under
-it too.
+with or without `stream_with_context`. Error handlers, `teardown_request` and
+`teardown_appcontext` functions run under it too.
 
 A request context pushed by hand (`app.test_request_context()`, or one pushed inside a request)
-gets its own scope, reset when the context is popped. If an application `teardown_request`
-function raises, Flask stops the teardown and that reset does not run.
+gets its own scope, reset when the context is popped, after its `teardown_request` functions and
+the `teardown_appcontext` functions of the app context it pushed, so they run under it as on a
+served request. If an application teardown function raises, Flask stops the teardown and that
+reset does not run. A copy made with `copy_current_request_context` opens no scope and never
+resets the scope of the context it copies: the function runs under the scope current where it is
+called, so wrap it with `audit.bind` to hand it to another thread.
 
 Work that outlives the request's code runs under the scope current where it runs (see
 [Threads and pools](sqlalchemy.md#threads-and-pools)):

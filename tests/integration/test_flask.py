@@ -10,17 +10,19 @@ Every write commits on its own connection, so the checks read committed rows of 
 from __future__ import annotations
 
 import asyncio
+import threading
 import uuid
 from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from flask import Flask, Request, stream_with_context
+from flask import Flask, Request, copy_current_request_context, stream_with_context
 from flask import request as flask_request
 from flask_sqlalchemy import SQLAlchemy
 from psycopg.conninfo import conninfo_to_dict
 from sqlalchemy import insert, text
 
+from auditstream import audit
 from auditstream.flask import Auditstream
 from auditstream.psycopg import AsyncAuditConnection
 from tests.support import db
@@ -225,3 +227,52 @@ def test_flask_sqlalchemy_sessions_write_with_the_actor_of_the_request(
         headers = {} if writer is None else as_(writer)
         assert client.post(f"/notes/{run}", headers=headers).status_code == 200
     assert_attributed(run, 8)
+
+
+@pytest.mark.parametrize("driver", DRIVERS)
+def test_f036_a_copied_nested_context_in_a_thread_keeps_the_request_actor(
+    database: Database, run: str, driver: str
+) -> None:
+    """F-036 (audit proof): a view as alice pushes a request context by hand for mallory, hands
+    work to a thread with `copy_current_request_context(audit.bind(fn))`, then writes again as
+    alice. All three rows must carry the actor of their writer."""
+
+    app = Flask(__name__)
+    errors: list[str] = []
+
+    def write(body: str, writer: str) -> None:
+        conn = connect(driver, database.dsn)
+        try:
+            db.rows(
+                conn,
+                "INSERT INTO note (run, writer, body) VALUES (%s, %s, %s) RETURNING id",
+                (run, writer, body),
+            )
+            assert db.rows(conn, PREPARED_TAGS) == [(0,)]
+            conn.commit()
+        finally:
+            conn.close()
+
+    @app.post("/nested")
+    def nested() -> str:
+        write("before", "alice")
+        with app.test_request_context("/", headers=as_("mallory")):
+            app.preprocess_request()
+            task = copy_current_request_context(audit.bind(lambda: write("thread", "mallory")))
+
+            def target() -> None:
+                try:
+                    task()
+                except Exception as error:  # recorded for the assertion
+                    errors.append(type(error).__name__)
+
+            thread = threading.Thread(target=target)
+            thread.start()
+            thread.join()
+        write("after", "alice")
+        return "ok"
+
+    Auditstream(app, actor=header_actor)
+    assert app.test_client().post("/nested", headers=as_("alice")).status_code == 200
+    with db.connect() as conn:
+        assert (db.misattributed(conn, run, 3, user), errors) == ([], [])
