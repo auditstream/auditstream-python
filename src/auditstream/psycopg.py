@@ -20,7 +20,10 @@ deferred constraint triggers and other writes fired at `COMMIT`; the functions o
 cursor, which write when the transaction of the `DECLARE` commits, or at the `DECLARE` itself on
 an autocommit connection; the functions of a server-side cursor, which write at each `FETCH`.
 Inside an explicit transaction, `SET_CONFIG_SQL` sets the actor for all of them, `COMMIT`
-included; an autocommit connection has no transaction for it.
+included; an autocommit connection has no transaction for it. The actor holds until the
+transaction ends or another `SET_CONFIG_SQL` runs, nested scopes and other users of the
+connection (threads or tasks sharing it) included; only a rollback to a savepoint opened before
+it undoes it.
 
 A cursor
 constructed directly (`ClientCursor(conn)`, `AsyncClientCursor(conn)`, `Cursor(conn)`): use

@@ -117,9 +117,12 @@ psycopg 3 prepares fail with or without Auditstream: turn preparing off there wi
   the transaction commits, or at the `DECLARE` on an autocommit connection, before any `FETCH`.
 
 `SET_CONFIG_SQL` sets the actor for the rest of an explicit transaction, its `COMMIT` included,
-and wins over the comment, so it covers all of these inside a transaction. It does nothing on
-an autocommit connection (`isolation_level="AUTOCOMMIT"`), where there is no transaction for it.
-Use it only inside a transaction:
+and wins over the comment, so it covers all of these inside a transaction. The actor holds
+until the transaction ends or another `SET_CONFIG_SQL` runs, nested scopes and other users of
+the connection included; only a rollback to a savepoint opened before it (a `begin_nested()`
+entered before it) undoes it.
+It does nothing on an autocommit connection (`isolation_level="AUTOCOMMIT"`), where there is
+no transaction for it. Use it only inside a transaction:
 
 ```python
 from auditstream import SET_CONFIG_SQL

@@ -13,7 +13,7 @@ import pytest
 import sqlalchemy
 from sqlalchemy import text
 
-from auditstream import audit
+from auditstream import SET_CONFIG_SQL, audit
 from auditstream.sqlalchemy import instrument_engine
 from tests.support import db
 from tests.support.db import Database
@@ -101,3 +101,95 @@ def test_sqlalchemy_is_on_the_line_the_run_asks_for(sqlalchemy_line: str) -> Non
     """The `sqlalchemy_line` fixture fails a run on the wrong SQLAlchemy line; every SQLAlchemy
     database test uses it."""
     assert sqlalchemy_line == sqlalchemy.__version__
+
+
+# F-023 (item 308-27): pools other than the default QueuePool. Each checkout commits and returns
+# the connection, pool_pre_ping pings at checkout (after the pooled backend is terminated, the
+# ping fails and the pool opens a new connection) and NullPool opens a new connection each time:
+# no actor survives from one checkout to the next, none is bound at one.
+POOLS: dict[str, dict[str, Any]] = {
+    "queue-pre-ping": {"pool_size": 1, "max_overflow": 0, "pool_pre_ping": True},
+    "null": {"poolclass": sqlalchemy.pool.NullPool},
+}
+BOB = {"type": "user", "id": "bob"}
+ACTORS = {"alice": ALICE, "bob": BOB}
+TERMINATE = (
+    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+    " WHERE datname = current_database() AND pid <> pg_backend_pid()"
+    " AND backend_type = 'client backend'"
+)
+
+
+@pytest.mark.parametrize("pool", POOLS)
+@pytest.mark.parametrize("driver", DRIVERS)
+def test_f023_pools_carry_no_actor_between_checkouts(
+    database: Database, driver: str, pool: str
+) -> None:
+    """Through PgBouncer the client's link to it survives the terminated backend, so pre-ping has
+    nothing to replace there and the leg checks attribution only; direct, the pid changes."""
+    run = str(uuid.uuid4())
+    pids: list[int] = []
+    sa_engine = instrument_engine(engine(driver, database.dsn, **POOLS[pool]))
+    try:
+        for writer in ("alice", None, "bob", None, "alice"):
+            if writer == "bob":  # the pooled backend dies; pre-ping replaces it at checkout
+                with db.connect(database.direct_dsn, autocommit=True) as admin:
+                    admin.execute(TERMINATE)
+            with sa_engine.connect() as connection:
+                pids.append(connection.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
+                if writer is None:
+                    connection.execute(INSERT, {"run": run, "writer": None})
+                else:
+                    with audit.scope(ACTORS[writer]):
+                        connection.execute(INSERT, {"run": run, "writer": writer})
+                connection.commit()
+            with audit.scope(BOB), sa_engine.connect():
+                pass  # a checkout under a scope binds nothing for the next one
+    finally:
+        sa_engine.dispose()
+    with db.connect(database.dsn) as conn:
+        assert db.misattributed(conn, run, 5, ACTORS.__getitem__) == []
+    if pool == "queue-pre-ping" and database.pooler == "none":
+        assert pids[0] == pids[1] != pids[2] == pids[4]  # reused, replaced once, reused
+
+
+@pytest.mark.parametrize("reset", ["rollback", None])
+@pytest.mark.parametrize("driver", DRIVERS)
+def test_f023_reset_on_return_ends_the_actor_of_a_returned_transaction(
+    database: Database, driver: str, reset: str | None
+) -> None:
+    """A connection goes back to the pool with its transaction open, holding SET_CONFIG_SQL and
+    a tagged write. Reset on return (SQLAlchemy's default, "rollback") ends it, so the next
+    checkout records its own actors; without it, the next user writes as the previous actor."""
+    run = str(uuid.uuid4())
+    options = {"pool_size": 1, "max_overflow": 0, "pool_reset_on_return": reset}
+    sa_engine = instrument_engine(engine(driver, database.dsn, **options))
+    try:
+        with audit.scope(ALICE):
+            raw = sa_engine.raw_connection()  # no Connection to roll back on close
+            cur = raw.cursor()
+            cur.execute(SET_CONFIG_SQL, (audit.set_config_value(),))
+            cur.execute("INSERT INTO note (run, writer, body) VALUES (%s, 'alice', 'sa')", (run,))
+            raw.close()  # back to the pool, transaction still open
+        with sa_engine.connect() as connection:
+            connection.execute(INSERT, {"run": run, "writer": None})
+            with audit.scope(BOB):
+                connection.execute(INSERT, {"run": run, "writer": "bob"})
+            connection.commit()
+    finally:
+        sa_engine.dispose()
+    with db.connect(database.dsn) as conn:
+        if reset == "rollback":
+            assert db.misattributed(conn, run, 2, ACTORS.__getitem__) == []
+        else:  # the hazard reset on return prevents: the next user's writes record alice
+            found = db.rows(
+                conn,
+                "SELECT after->>'writer', actor->>'id', actor_source FROM auditstream.changes"
+                " WHERE table_name = 'note' AND after->>'run' = %s ORDER BY id",
+                (run,),
+            )
+            assert found == [
+                ("alice", "alice", "set_config"),
+                (None, "alice", "set_config"),
+                ("bob", "alice", "set_config"),
+            ]
