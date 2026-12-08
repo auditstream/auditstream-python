@@ -9,10 +9,12 @@ string and comment closes), so its trailing run is what PostgreSQL's lexer sees.
 
 from __future__ import annotations
 
+import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from auditstream import Scope
+from auditstream import Scope, UnsupportedQueryError
+from auditstream._lexer import scan_tail
 from auditstream.transport import decode_sql, is_tagged, outgoing, retag_sql, tag_sql
 from tests.support.tags import auditstream_keys, run_pairs
 
@@ -196,7 +198,12 @@ def test_tag_sql_keeps_a_tag_or_appends_one(statement: tuple[str, str]) -> None:
 @PROPERTIES
 @given(st.text(), st.booleans())
 def test_retag_of_any_text_ends_with_the_scope_tag(sql: str, standard: bool) -> None:
-    # Any text, malformed or not: readers record the scope's actor, and nothing raises.
+    # Any text, malformed or not: readers record the scope's actor. The one refusal is text
+    # that ends inside a quoted token, where a tag's quote could close a string (F-004).
+    if scan_tail(sql, standard_conforming_strings=standard).ends_in_quote:
+        with pytest.raises(UnsupportedQueryError):
+            retag_sql(sql, A, standard_conforming_strings=standard)
+        return
     out = retag_sql(sql, A, standard_conforming_strings=standard)
     assert records(out, A)
     assert outgoing(sql, A, standard_conforming_strings=standard).text == out

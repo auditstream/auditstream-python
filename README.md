@@ -72,6 +72,10 @@ connection with `prepare_threshold=None`. `prepare=False` covers `execute` only:
 statement cache, keeps the actor in a named prepared statement on the server, which the
 specification forbids.
 
+Inside a scope, text that ends inside a string, quoted identifier or dollar quote that never
+closes raises `UnsupportedQueryError` and is not sent: PostgreSQL rejects it outside a scope,
+and a tag appended to it could close the string and make it run.
+
 ## Scopes
 
 ```python
