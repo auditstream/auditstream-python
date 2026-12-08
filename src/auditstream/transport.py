@@ -74,8 +74,10 @@ _BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
 _CONTEXT_KEYS = ("requestId", "source", "ip", "userAgent")
 
 # The limits of PostgreSQL's `numeric`, which holds every number of a `jsonb` value
-# (`numeric.c`): an exponent below INT_MAX / 2, at most 16,383 digits after the point, and a
-# most significant digit at most 131,071 places before it. Ported from the TypeScript SDK.
+# (`numeric.c`): an exponent of at most INT_MAX / 2 either way, at most 16,383 digits after the
+# point, and a most significant digit at most 131,071 places before it. Ported from the
+# TypeScript SDK. PostgreSQL 16 to 19 accept an exponent of exactly INT_MAX / 2, which only a
+# zero can carry (`0e1073741823`); PostgreSQL 15 rejects it, and `decode_sql` reads as 16 does.
 _PG_EXPONENT_LIMIT = 1_073_741_823
 _PG_MAX_DSCALE = 16_383
 _PG_MAX_MSD_POSITION = 131_071
@@ -96,7 +98,7 @@ def _pg_number(token: str) -> Decimal:
     """`parse_float`: a number with a fraction or an exponent, rejected outside `numeric`."""
     mantissa, has_exponent, exponent_text = token.lower().partition("e")
     exponent = int(exponent_text) if has_exponent else 0
-    if abs(exponent) >= _PG_EXPONENT_LIMIT:
+    if abs(exponent) > _PG_EXPONENT_LIMIT:
         raise _Malformed("exponent out of range")
     whole, _, fraction = mantissa.lstrip("-").partition(".")
     if max(0, len(fraction) - exponent) > _PG_MAX_DSCALE:
@@ -221,6 +223,9 @@ def decode_sql(sql: str) -> Decoded:
     reader, it does not lex the whole statement: it reads the final block comment of the last
     4,096 characters, even when that comment sits inside a `--` comment. That is why encoders
     append after a line break when the statement ends inside one.
+
+    Numbers are read as PostgreSQL 16 to 19 read them. PostgreSQL 15 differs on one input: it
+    rejects a zero with exponent 1073741823 (`0e1073741823`), which `decode_sql` accepts.
     """
     body = _trailing_comment_body(sql)
     if body is None:
