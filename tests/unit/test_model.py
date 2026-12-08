@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import json
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -23,7 +24,7 @@ from auditstream import (
     errors,
     safe_request_id,
 )
-from auditstream.transport import encode
+from auditstream.transport import decode_sql, encode
 
 # Worked examples of spec/transport.md, "Canonical JSON and base64url encoding".
 MINIMAL_JSON = '{"type":"user","id":"usr_42"}'
@@ -442,3 +443,227 @@ def test_lone_surrogate_error_does_not_chain_the_value(extra: dict[str, Any] | N
     assert "SECRET" not in str(error)
     assert error.__cause__ is None
     assert error.__suppress_context__
+
+
+# Typed constructors (F-066)
+
+
+@pytest.mark.parametrize("kind", ["user", "api_key", "ai_agent", "service", "system"])
+def test_typed_constructors_keep_on_behalf_of_tenant_and_extra(kind: str) -> None:
+    # F-066: a constructor that dropped on_behalf_of would record a service acting for a user as
+    # the bare service. Checked on the model, the payload and what the engine's reader decodes.
+    principal = Principal("user", "usr_1", tenant="t1", extra={"p": 1})
+    actor = getattr(Actor, kind)("id_1", on_behalf_of=principal, tenant="t2", extra={"k": "v"})
+    assert actor == Actor(kind, "id_1", principal, "t2", {"k": "v"})  # type: ignore[arg-type]
+    expected = {
+        "type": kind,
+        "id": "id_1",
+        "onBehalfOf": {"type": "user", "id": "usr_1", "tenant": "t1", "p": 1},
+        "tenant": "t2",
+        "k": "v",
+    }
+    assert actor.to_dict() == expected
+    decoded = decode_sql("SELECT 1 " + Scope.build(actor).comment)
+    assert decoded.actor_source == "comment"
+    assert decoded.actor == expected
+
+
+# transport.encode (F-067)
+
+
+def test_encode_carries_the_context() -> None:
+    # F-067: DESIGN 1.6, encode(actor, context) is the value of the comment, context included.
+    actor = Actor.user("usr_1")
+    context = Context(request_id="req_1", source="api", extra={"k": "v"})
+    encoded = encode(actor, context)
+    assert encoded == Scope.build(actor, context).encoded
+    assert encoded != encode(actor)
+    assert encode(actor, None) == encode(actor)
+    decoded = decode_sql(f"SELECT 1 /*auditstream='{encoded}'*/")
+    assert decoded.actor_source == "comment"
+    assert decoded.actor == {"type": "user", "id": "usr_1"}
+    assert decoded.context == {"requestId": "req_1", "source": "api", "k": "v"}
+
+
+# Nesting limit of extra (F-068)
+
+
+def nested(container: str, levels: int) -> Any:
+    """`levels` objects or lists around a number."""
+    value: Any = 0
+    for _ in range(levels):
+        value = {"k": value} if container == "object" else [value]
+    return value
+
+
+NESTING_PLACEMENTS: dict[str, Any] = {
+    "actor": lambda v: Actor.user("u", extra={"n": v}),
+    "on-behalf-of": lambda v: Principal("user", "u", extra={"n": v}),
+    "context": lambda v: Context(extra={"n": v}),
+}
+
+
+@pytest.mark.parametrize("placement", NESTING_PLACEMENTS)
+@pytest.mark.parametrize("container", ["object", "list"])
+def test_extra_nesting_limit_is_exactly_256_levels(container: str, placement: str) -> None:
+    # F-068: `extra={"n": v}` puts `v` at level 1, so 255 containers put the number at level 256,
+    # the deepest allowed; one more is too deep, before any serialization. (A scope of the
+    # 255-level value is over 512 bytes, so the boundary is checked on the model.)
+    build = NESTING_PLACEMENTS[placement]
+    build(nested(container, 255))
+    with pytest.raises(PayloadTooLargeError, match="nested more than 256 levels"):
+        build(nested(container, 256))
+
+
+def test_deep_object_nesting_is_an_auditstream_error() -> None:
+    # F-068: if object levels were not counted, this would end in a RecursionError, which is not
+    # an AuditstreamError (a Flask resolver would answer 500 instead of rejecting the actor).
+    with pytest.raises(PayloadTooLargeError):
+        Actor.user("u", extra={"n": nested("object", 5000)})
+
+
+# Error classes and scope equality (F-076)
+
+ERROR_CLASS_CASES: list[Any] = [
+    pytest.param(lambda: Actor.from_dict([1]), InvalidActorError, id="actor-not-an-object"),
+    pytest.param(lambda: Principal.from_dict("x"), InvalidActorError, id="principal-not-object"),
+    pytest.param(lambda: Context.from_dict("x"), InvalidContextError, id="context-not-an-object"),
+    pytest.param(lambda: Actor("user", "u", tenant=""), InvalidActorError, id="actor-tenant"),
+    pytest.param(
+        lambda: Principal("user", "u", tenant=""), InvalidActorError, id="principal-tenant"
+    ),
+    pytest.param(
+        lambda: Scope.from_payload({"type": "user", "id": "u", "context": 1}),
+        InvalidContextError,
+        id="payload-context-not-an-object",
+    ),
+]
+
+
+@pytest.mark.parametrize(("make", "error"), ERROR_CLASS_CASES)
+def test_model_errors_have_their_documented_class(make: Any, error: type[Exception]) -> None:
+    # F-076: DESIGN 1.7. The Flask extension answers InvalidActorError with a 401; another class,
+    # such as a TypeError, would be a 500 and slip past code that catches the documented one.
+    with pytest.raises(error) as raised:
+        make()
+    assert type(raised.value) is error
+    assert isinstance(raised.value, ValueError)
+
+
+def test_scopes_of_different_actors_or_contexts_differ() -> None:
+    # F-076: scopes compare by their canonical JSON, never all equal.
+    alice = Scope.build(Actor.user("a"))
+    others = [
+        Scope.build(Actor.user("b")),
+        Scope.build(Actor.service("a")),
+        Scope.build(Actor.user("a", tenant="t")),
+        Scope.build(Actor.user("a"), Context(request_id="r")),
+    ]
+    for other in others:
+        assert alice != other
+        assert not alice == other  # noqa: SIM201
+    assert len({alice, *others}) == 1 + len(others)
+    assert alice == Scope.build(Actor.user("a"))
+    assert hash(alice) == hash(Scope.build({"type": "user", "id": "a"}))
+    assert alice != alice.json
+
+
+# Reserved extra keys, per object (F-010)
+
+# The nine names that DESIGN 1.2 lists as known keys.
+ALL_KNOWN_KEYS = ("type", "id", "onBehalfOf", "tenant", "context", "requestId", "source", "ip")
+ALL_KNOWN_KEYS += ("userAgent",)
+OWN_KEYS: dict[str, tuple[Any, type[Exception], set[str]]] = {
+    # object: (build with extra, error class, the keys the object sets itself)
+    "actor": (
+        lambda extra: Actor.user("u", extra=extra),
+        InvalidActorError,
+        {"type", "id", "onBehalfOf", "tenant", "context"},
+    ),
+    "on-behalf-of": (
+        lambda extra: Principal("user", "u", extra=extra),
+        InvalidActorError,
+        {"type", "id", "tenant", "onBehalfOf"},
+    ),
+    "context": (
+        lambda extra: Context(extra=extra),
+        InvalidContextError,
+        {"requestId", "source", "ip", "userAgent"},
+    ),
+}
+
+
+@pytest.mark.parametrize("key", ALL_KNOWN_KEYS)
+@pytest.mark.parametrize("obj", OWN_KEYS)
+def test_extra_reserves_only_the_keys_of_its_own_object(obj: str, key: str) -> None:
+    # F-010: spec/transport.md "Unknown keys in actor, onBehalfOf, and context MUST remain
+    # permitted", as the TypeScript SDK's per-object sets do (transport.ts KNOWN_ACTOR_KEYS,
+    # KNOWN_NESTED_ACTOR_KEYS, KNOWN_CONTEXT_KEY_SET). A key known to another object is an
+    # unknown key here, so no key is ever written twice in one object.
+    build, error, own = OWN_KEYS[obj]
+    if key in own:
+        with pytest.raises(error, match=f"must not hold the key '{key}'"):
+            build({key: "x"})
+    else:
+        assert build({key: "x"}).to_dict()[key] == "x"
+
+
+def test_a_context_may_hold_unknown_keys_named_like_actor_keys() -> None:
+    # F-010: the reader takes the actor type only from the top level and onBehalfOf.
+    payload = {"type": "user", "id": "a", "context": {"type": "service", "id": "s"}}
+    scope = Scope.from_payload(payload)
+    assert scope.json == '{"type":"user","id":"a","context":{"id":"s","type":"service"}}'
+    decoded = decode_sql("SELECT 1 " + scope.comment)
+    assert decoded.actor == {"type": "user", "id": "a"}
+    assert decoded.context == {"type": "service", "id": "s"}
+
+
+# Numbers in unknown keys (F-053)
+
+README = (Path(__file__).resolve().parents[2] / "README.md").read_text(encoding="utf-8")
+FLASK_DOCS = (Path(__file__).resolve().parents[2] / "docs/flask.md").read_text(encoding="utf-8")
+
+SCHEMA_VALID_NUMBERS = [
+    pytest.param({"confidence": 0.93}, None, id="fraction-in-actor"),
+    pytest.param({"zz": 2**53}, None, id="int-2**53"),
+    pytest.param({"zz": -(2**53)}, None, id="int-minus-2**53"),
+    pytest.param({"zz": 3.238513939649072e-34}, None, id="tiny-float"),
+    pytest.param({}, {"requestId": "r", "score": 0.5}, id="fraction-in-context"),
+]
+
+
+@pytest.mark.parametrize(("unknown", "context"), SCHEMA_VALID_NUMBERS)
+def test_numbers_the_spec_permits_but_the_sdk_rejects(
+    unknown: dict[str, Any], context: dict[str, Any] | None
+) -> None:
+    # F-053: these payloads are valid against spec/schemas/actor.schema.json and the TypeScript
+    # SDK encodes them; the numbers rule of DESIGN 1.2 rejects them (DESIGN 9.5) and the README
+    # says so. A string carries such a value.
+    payload: dict[str, Any] = {"type": "user", "id": "u", **unknown}
+    if context is not None:
+        payload["context"] = context
+    error = InvalidActorError if context is None else InvalidContextError
+    with pytest.raises(error):
+        Scope.from_payload(payload)
+    as_strings = {key: str(value) for key, value in unknown.items()}
+    Scope.from_payload({"type": "user", "id": "u", **as_strings})
+
+
+def test_readme_states_the_numbers_rule_for_unknown_keys() -> None:
+    # F-053: the rule narrows spec/transport.md ("Unknown keys ... MUST remain permitted"), so the
+    # user-facing docs state it.
+    section = flat(README.split("\n### Numbers in unknown keys\n", 1)[1].split("\n#", 1)[0])
+    for words in (
+        "`-9007199254740991` to `9007199254740991`",
+        "`1.0` is written `1`",
+        "A fraction (`0.93`)",
+        "`InvalidActorError`, or `InvalidContextError` in the context",
+        "stricter than `spec/transport.md`",
+        "as a string",
+    ):
+        assert words in section, words
+    assert "README.md#numbers-in-unknown-keys" in FLASK_DOCS
+
+
+def flat(text: str) -> str:
+    return " ".join(text.split())

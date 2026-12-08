@@ -47,7 +47,9 @@ given to `init_app` replace the constructor's for that app.
   only when there is an actor. Pass client-supplied IDs through `safe_request_id`: an unsafe one
   would make the request fail.
 - Exceptions of the resolvers propagate unchanged. An invalid actor raises `InvalidActorError`,
-  a 500: a programming error, not a client error.
+  a 500: a programming error, not a client error. A fraction or an integer beyond `2**53 - 1` in
+  an unknown key is invalid, see
+  [Numbers in unknown keys](../README.md#numbers-in-unknown-keys).
 
 ### What the tag reveals
 

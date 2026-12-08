@@ -94,6 +94,19 @@ around the work only, never across a `yield`, or the consumer gets its actor. `a
 the parameter of `SET_CONFIG_SQL`, which works only inside an explicit transaction and wins over
 the comment. `SET LOCAL` with a literal is not offered: no actor JSON is ever quoted by hand.
 
+### Numbers in unknown keys
+
+Keys of the actor, `onBehalfOf` or context other than the known ones go in `extra`, and any key
+in a payload that is not known becomes `extra` too. A number there, at any depth, must be an
+integer from `-(2**53 - 1)` to `2**53 - 1` (`-9007199254740991` to `9007199254740991`). A
+`float` with no fraction counts as that integer (`1.0` is written `1`). A fraction (`0.93`),
+NaN, an infinity, a larger integer and any other numeric type (`Decimal`, `Fraction`, NumPy
+scalars) raise `InvalidActorError`, or `InvalidContextError` in the context. So both SDKs write
+the same bytes for the same actor. This is stricter than `spec/transport.md`, which permits any
+JSON value in an unknown key and which the TypeScript SDK follows: send a fraction or a 64-bit
+identifier as a string (`"0.93"`, `"9007199254740993"`). `true` and `false` are not numbers and
+stay as they are. Values nested more than 256 levels deep raise `PayloadTooLargeError`.
+
 ### What the tag reveals
 
 The actor and its context travel in the SQL text, base64url-encoded, not encrypted. Whoever can
