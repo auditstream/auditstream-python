@@ -20,6 +20,7 @@ import re
 from typing import NamedTuple
 
 __all__ = [
+    "SQL_WHITESPACE",
     "TAIL_WINDOW",
     "CommentSpan",
     "TailInfo",
