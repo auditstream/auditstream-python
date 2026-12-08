@@ -185,7 +185,8 @@ session is scoped to the app context, so requests never share one; flush or comm
 request. Writes that deferred constraint triggers make at that commit carry no tag: see "Not
 tagged" in [docs/sqlalchemy.md](sqlalchemy.md) for `SET_CONFIG_SQL`.
 
-`auditstream init --migrations alembic --table public.invoice --out migrations/versions` writes
-an Alembic revision next to Flask-Migrate's own, on its current head. `flask db upgrade` applies
+`auditstream init --migrations alembic --table public.invoice --out migrations/versions` (CLI
+0.2.7 or later) writes an Alembic revision next to Flask-Migrate's own, on its current head.
+`flask db upgrade` applies
 it; it runs outside any request, so its statements carry no actor (see
 [Outside requests](#outside-requests)).
