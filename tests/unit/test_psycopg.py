@@ -35,7 +35,10 @@ def test_audited_cursor_classes_are_created_once_per_base() -> None:
     assert audited_cursor_class(AsyncCursor) is AsyncAuditCursorMixin
     for base in (ClientCursor, RawCursor, MyCursor):
         audited = audited_cursor_class(base)
-        assert audited.__mro__[1:3] == (AuditCursorMixin, base)
+        # The mixin sits right above psycopg's own Cursor: every class of `base` runs first.
+        mixin_at = audited.__mro__.index(AuditCursorMixin)
+        assert audited.__mro__[1:mixin_at] == base.__mro__[: base.__mro__.index(Cursor)]
+        assert audited.__mro__[mixin_at + 1] is Cursor
         assert audited_cursor_class(base) is audited
         assert audited_cursor_class(audited) is audited
     with pytest.raises(TypeError, match="ServerCursor"):

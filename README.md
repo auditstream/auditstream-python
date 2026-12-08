@@ -113,6 +113,10 @@ inside a scope they raise `UnsupportedQueryError`. Not tagged: named cursors
 `cursor_factory` set on it later, or passed to `conn.cursor()`, is not audited. Prefer
 `connect()` or `AuditConnection`, which audit those too.
 
+On both drivers a cursor class of your own (`cursor_factory`) is audited by placing the SDK right
+above the driver's own cursor: your methods run first, so a comment they append to the query (a
+tracing commenter such as sqlcommenter) comes before the actor tag, which stays the final comment.
+
 ## SQLAlchemy
 
 ```python

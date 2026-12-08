@@ -406,12 +406,14 @@ def _audited(base: type[AnyCursor]) -> type[AnyCursor]:
         raise TypeError(f"{base.__name__} is not a psycopg Cursor or AsyncCursor class")
     if base in (Cursor, AsyncCursor):
         return mixin
-    return type(f"Audit{base.__name__}", (mixin, base), {"__slots__": ()})
+    return type(f"Audit{base.__name__}", (base, mixin), {"__slots__": ()})
 
 
 def audited_cursor_class(base: type[CursorT]) -> type[CursorT]:
     """The audited subclass of `base` (`Cursor`, `ClientCursor`, `RawCursor`, their async forms
-    or a user's subclass), created once per class; an audited class is returned as it is."""
+    or a user's subclass), created once per class; an audited class is returned as it is. The
+    audit mixin comes right above psycopg's own cursor in the MRO: the methods of a user's
+    subclass run first, so a comment they append stays before the actor tag."""
     return cast(type[CursorT], _audited(cast(Any, base)))
 
 
