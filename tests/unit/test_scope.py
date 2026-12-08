@@ -1,0 +1,238 @@
+"""The scope API (DESIGN 1.3 and 1.5): one test per rule of `ScopeManager`, nesting, threads
+with and without `audit.bind`, asyncio tasks, and `set_config_value`."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import sys
+from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+import pytest
+
+from auditstream import SET_CONFIG_SQL, InvalidActorError, NoActiveScopeError, Scope, audit
+
+ALICE = {"type": "user", "id": "alice"}
+BOB = {"type": "user", "id": "bob"}
+
+
+def actor_id() -> str | None:
+    scope = audit.current()
+    return None if scope is None else scope.actor.id
+
+
+def test_with_sets_the_scope_and_restores_it_even_on_error() -> None:
+    assert audit.current() is None
+    with audit.scope(ALICE, context={"requestId": "r1"}) as scope:
+        assert audit.current() is scope
+        assert scope == Scope.build(ALICE, {"requestId": "r1"})
+    assert audit.current() is None
+    with pytest.raises(KeyError), audit.scope(ALICE):
+        raise KeyError("x")
+    assert audit.current() is None
+
+
+def test_scope_is_validated_where_it_is_written() -> None:
+    with pytest.raises(InvalidActorError):
+        audit.scope({"type": "user"})
+
+
+def test_nested_scope_replaces_the_outer_one_and_restores_it() -> None:
+    with audit.scope(ALICE):
+        with audit.scope(BOB, context={"source": "job"}) as inner:
+            assert actor_id() == "bob"
+            assert inner.context is not None
+        assert actor_id() == "alice"
+        assert audit.current() == Scope.build(ALICE)
+
+
+def test_async_with() -> None:
+    async def main() -> str | None:
+        async with audit.scope(ALICE):
+            await asyncio.sleep(0)
+            return actor_id()
+
+    assert asyncio.run(main()) == "alice"
+    assert audit.current() is None
+
+
+# Rule 1: decorator on a sync function.
+
+
+def test_decorator_on_a_sync_function_activates_anew_on_each_call() -> None:
+    @audit.scope(ALICE)
+    def depth(n: int, *, step: int = 1) -> list[str | None]:
+        """Doc."""
+        return [actor_id()] + (depth(n - step) if n else [])
+
+    assert depth(2) == ["alice"] * 3
+    assert depth.__name__ == "depth"
+    assert depth.__doc__ == "Doc."
+    assert audit.current() is None
+
+
+async def _coroutine() -> None:
+    raise AssertionError("never runs")
+
+
+def _generator() -> Iterator[int]:
+    yield 1
+
+
+async def _async_generator() -> AsyncIterator[int]:
+    yield 1
+
+
+@pytest.mark.parametrize("make", [_coroutine, _generator, _async_generator])
+def test_sync_function_returning_deferred_work_is_rejected(make: Any) -> None:
+    returned: list[Any] = []
+
+    @audit.scope(ALICE)
+    def work() -> Any:
+        returned.append(make())
+        return returned[0]
+
+    with pytest.raises(TypeError, match="use `async def`, or `with` inside the function"):
+        work()
+    if inspect.iscoroutine(returned[0]):
+        assert inspect.getcoroutinestate(returned[0]) == inspect.CORO_CLOSED
+    if inspect.isgenerator(returned[0]):
+        assert inspect.getgeneratorstate(returned[0]) == inspect.GEN_CLOSED
+    assert audit.current() is None
+
+
+def test_generator_functions_cannot_be_decorated() -> None:
+    for fn in (_generator, _async_generator):
+        with pytest.raises(TypeError, match="never open across a `yield`"):
+            audit.scope(ALICE)(fn)
+
+
+def test_scope_inside_a_generator_must_not_stay_open_across_a_yield() -> None:
+    def rows() -> Iterator[str | None]:
+        for _ in range(2):
+            with audit.scope(BOB):  # the documented use: around the work only
+                seen = actor_id()
+            yield seen
+
+    def leaky() -> Iterator[None]:
+        with audit.scope(BOB):
+            yield
+
+    with audit.scope(ALICE):
+        assert [(row, actor_id()) for row in rows()] == [("bob", "alice")] * 2
+        # Across a `yield` the scope leaks into the consumer, which shares the generator's
+        # context: the limitation the TypeError message and the README warn about.
+        held = leaky()
+        next(held)
+        assert actor_id() == "bob"
+        held.close()
+        assert actor_id() == "alice"
+
+
+# Rule 2: decorator on an async def; tasks are isolated.
+
+
+def test_decorator_on_an_async_function_lasts_across_awaits_and_tasks_are_isolated() -> None:
+    def make(actor: dict[str, str]) -> Any:
+        @audit.scope(actor)
+        async def work() -> list[str | None]:
+            seen = []
+            for _ in range(5):
+                seen.append(actor_id())
+                await asyncio.sleep(0)
+            return seen
+
+        return work
+
+    async def main() -> list[list[str | None]]:
+        return list(await asyncio.gather(make(ALICE)(), make(BOB)(), make(ALICE)()))
+
+    assert asyncio.run(main()) == [["alice"] * 5, ["bob"] * 5, ["alice"] * 5]
+    assert audit.current() is None
+
+
+async def _plain() -> str | None:
+    await asyncio.sleep(0)
+    return actor_id()
+
+
+# Python 3.11 has no inspect.markcoroutinefunction; the plain async def case runs everywhere.
+@pytest.mark.parametrize("marked", [False] + ([True] if sys.version_info >= (3, 12) else []))
+def test_decorator_on_a_function_detected_as_coroutine_function(marked: bool) -> None:
+    def sync_returning_a_coroutine() -> Any:
+        return _plain()
+
+    fn: Any = _plain
+    if marked:
+        fn = inspect.markcoroutinefunction(sync_returning_a_coroutine)  # type: ignore[attr-defined, unused-ignore]
+    assert asyncio.run(audit.scope(ALICE)(fn)()) == "alice"
+
+
+# Rules 3 and 4: one token per manager, exit in reverse order.
+
+
+def test_entering_an_active_manager_raises() -> None:
+    manager = audit.scope(ALICE)
+    with manager, pytest.raises(RuntimeError, match="already active"), manager:
+        pass
+    assert audit.current() is None
+    with manager:  # usable again once it exited
+        assert actor_id() == "alice"
+
+
+def test_exit_out_of_order_raises_and_does_not_reset() -> None:
+    outer, inner = audit.scope(ALICE), audit.scope(BOB)
+    outer.__enter__()
+    inner.__enter__()
+    with pytest.raises(RuntimeError, match="reverse order"):
+        outer.__exit__(None, None, None)
+    assert actor_id() == "bob"
+    inner.__exit__(None, None, None)
+    outer.__exit__(None, None, None)
+    assert audit.current() is None
+
+
+# Threads and bind.
+
+
+def test_threads_run_under_the_scope_of_bind_and_without_one_otherwise() -> None:
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with audit.scope(ALICE):
+            for_alice = pool.submit(audit.bind(actor_id))
+            with audit.scope(BOB):
+                for_bob = pool.submit(audit.bind(actor_id))
+        unbound = pool.submit(actor_id)
+        assert (for_alice.result(), for_bob.result(), unbound.result()) == ("alice", "bob", None)
+
+
+def test_bind_without_a_scope_is_an_explicit_no_actor() -> None:
+    nobody = audit.bind(actor_id)
+    with audit.scope(ALICE):
+        assert nobody() is None
+        assert actor_id() == "alice"
+
+
+def test_bind_an_async_function() -> None:
+    async def later() -> str | None:
+        await asyncio.sleep(0)
+        return actor_id()
+
+    with audit.scope(ALICE):
+        bound = audit.bind(later)
+    assert asyncio.run(bound()) == "alice"
+
+
+# set_config_value (DESIGN 1.5).
+
+
+def test_set_config_value() -> None:
+    bob = Scope.build(BOB)
+    with audit.scope(ALICE, context={"requestId": "r1"}) as scope:
+        assert audit.set_config_value() == scope.json
+        assert audit.set_config_value(bob) == bob.json
+    assert audit.set_config_value(bob) == '{"type":"user","id":"bob"}'
+    with pytest.raises(NoActiveScopeError):
+        audit.set_config_value()
+    assert SET_CONFIG_SQL == "SELECT pg_catalog.set_config('auditstream.actor', %s, true)"

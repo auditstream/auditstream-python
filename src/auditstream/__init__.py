@@ -16,6 +16,7 @@ from auditstream._model import (
     Scope,
     safe_request_id,
 )
+from auditstream._scope import SET_CONFIG_SQL, audit
 from auditstream.errors import (
     AuditstreamError,
     InvalidActorError,
@@ -32,6 +33,7 @@ except PackageNotFoundError:  # pragma: no cover - only when running from a bare
     __version__ = "0.0.0"
 
 __all__ = [
+    "SET_CONFIG_SQL",
     "Actor",
     "ActorType",
     "AuditstreamError",
@@ -46,6 +48,7 @@ __all__ = [
     "UnsupportedDriverError",
     "UnsupportedQueryError",
     "__version__",
+    "audit",
     "errors",
     "safe_request_id",
 ]

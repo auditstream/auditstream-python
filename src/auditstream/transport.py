@@ -23,6 +23,7 @@ from auditstream._lexer import (
     scan_tail,
 )
 from auditstream._model import ACTOR_TYPES, MAX_PAYLOAD_BYTES, Actor, Context, Scope
+from auditstream._scope import _current
 from auditstream._sqlcommenter import AUDITSTREAM_KEY, find_tag, read_pairs
 
 __all__ = [
@@ -270,7 +271,8 @@ def tag_sql(
     sql: str, scope: Scope | None = None, *, standard_conforming_strings: bool = True
 ) -> str:
     """`sql` with the scope's tag appended, unless it already ends with a tag (for any actor),
-    as the TypeScript SDK's `tagSql` does. `sql` itself when `scope` is `None`.
+    as the TypeScript SDK's `tagSql` does. `scope` defaults to `audit.current()`; `sql` itself
+    when there is no scope.
 
     "Already ends with a tag" is decided lexically ("Comment placement and grammar"): the
     statement's last element, after its last SQL token, is a block comment that readers
@@ -279,7 +281,9 @@ def tag_sql(
     replaces a tag for another actor; `tag_sql` is for text built outside any driver.
     """
     if scope is None:
-        return sql
+        scope = _current.get()
+        if scope is None:
+            return sql
     if not (has_marker(sql) or may_end_with_run(sql)):
         return _append(sql, scope, after_line_comment=False)
     tail = scan_tail(sql, standard_conforming_strings=standard_conforming_strings)
