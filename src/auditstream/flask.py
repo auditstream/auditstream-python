@@ -264,10 +264,16 @@ def _instrument_engines(app: Flask, db: SQLAlchemy) -> None:
             "Auditstream(sqlalchemy=db) needs db.init_app(app) first: initialize Auditstream "
             "after Flask-SQLAlchemy, with the SQLAlchemy instance initialized on this app"
         )
-    from auditstream.sqlalchemy import instrument_engine  # noqa: PLC0415 (only with SQLAlchemy)
+    from auditstream.sqlalchemy import (  # noqa: PLC0415 (only with SQLAlchemy)
+        _check_engine,
+        instrument_engine,
+    )
 
     with app.app_context():
         engines = list(db.engines.values())
+    # Every engine is checked before any is instrumented: a refused app keeps none audited.
+    for engine in engines:
+        _check_engine(engine)
     for engine in engines:
         instrument_engine(engine)
 
