@@ -195,3 +195,72 @@ def test_async_cursors_tag_every_call_kind(database: Database) -> None:
             await conn.rollback()
 
     asyncio.run(main())
+
+
+PIPELINE_ROUNDS = 3
+
+
+@pytest.mark.parametrize("returning", [False, True], ids=["plain", "returning"])
+def test_executemany_in_an_explicit_pipeline_at_threshold_0_is_never_prepared(
+    database: Database, returning: bool
+) -> None:
+    """F-033: the executemany guard is released when the call returns, but in an explicit
+    pipeline psycopg processes the results (and its prepare bookkeeping) only at the next sync.
+    At `prepare_threshold=0`, no tagged statement may end up prepared, the threshold comes back,
+    and every row carries the actor of the scope it was sent in."""
+    run = str(uuid.uuid4())
+    with AuditConnection.connect(database.dsn, prepare_threshold=0) as conn:
+        cur = conn.cursor()
+        expected: list[str | None] = []
+        for _ in range(PIPELINE_ROUNDS):
+            with conn.pipeline():
+                with audit.scope(ALICE):
+                    cur.executemany(
+                        INSERT + " RETURNING writer", [(run, "alice")] * 3, returning=returning
+                    )
+                    with audit.scope(BOB):
+                        conn.execute(INSERT, (run, "bob"), prepare=True)
+                cur.executemany(INSERT, [(run, None)] * 2)  # untagged, outside a scope
+            # Queued in a scope, results read only at the pipeline's sync, outside it.
+            with conn.pipeline():
+                with audit.scope(BOB):
+                    cur.executemany(INSERT, [(run, "bob")] * 2)
+                conn.execute("SELECT 1")
+            expected += ["alice"] * 3 + ["bob"] + [None] * 2 + ["bob"] * 2
+            assert conn.prepare_threshold == 0
+            assert conn.execute(PREPARED_TAGS).fetchone() == (0,)
+        assert recorded(conn) == expected
+        conn.rollback()
+
+
+def test_async_executemany_in_an_explicit_pipeline_at_threshold_0_is_never_prepared(
+    database: Database,
+) -> None:
+    """F-033, async: the same as the sync pipeline test, on an `AsyncAuditConnection`."""
+    run = str(uuid.uuid4())
+
+    async def main() -> None:
+        conn = await AsyncAuditConnection.connect(database.dsn, prepare_threshold=0)
+        async with conn:
+            cur = conn.cursor()
+            expected: list[str | None] = []
+            for _ in range(PIPELINE_ROUNDS):
+                for returning in (False, True):
+                    async with conn.pipeline():
+                        async with audit.scope(ALICE):
+                            await cur.executemany(
+                                INSERT + " RETURNING writer",
+                                [(run, "alice")] * 3,
+                                returning=returning,
+                            )
+                            async with audit.scope(BOB):
+                                await conn.execute(INSERT, (run, "bob"), prepare=True)
+                        await cur.executemany(INSERT, [(run, None)] * 2)
+                    expected += ["alice"] * 3 + ["bob"] + [None] * 2
+                    assert conn.prepare_threshold == 0
+                    found = await (await conn.execute(PREPARED_TAGS)).fetchone()
+                    assert found == (0,)
+            assert await async_recorded(conn) == expected
+            await conn.rollback()
+
+    asyncio.run(main())
