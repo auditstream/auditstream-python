@@ -4,6 +4,7 @@ responses and the paths around the middleware."""
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import io
 from collections.abc import Iterator
@@ -11,11 +12,12 @@ from typing import Any
 
 import pytest
 from flask import Blueprint, Flask, Request, request, send_file, stream_with_context
+from flask_sqlalchemy import SQLAlchemy
 from werkzeug.exceptions import Unauthorized
 from werkzeug.test import EnvironBuilder
 from werkzeug.wsgi import FileWrapper
 
-from auditstream import Context, InvalidActorError, Scope, audit
+from auditstream import Context, InvalidActorError, Scope, UnsupportedDriverError, audit
 from auditstream.flask import ActorRequiredError, Auditstream
 
 ACTOR = "X-Test-Actor"
@@ -479,3 +481,47 @@ def test_the_hook_run_twice_by_hand_still_resets_on_teardown() -> None:
         app.preprocess_request()
         assert current_id() == "mallory"
     assert audit.current() is None
+
+
+def test_async_views_see_the_scope_of_their_request() -> None:
+    app, _ = make_app()
+
+    @app.get("/async")
+    async def async_view() -> dict[str, Any]:
+        before = current_id()
+        # Tasks copy the coroutine's context, which asgiref copied from the request's.
+        tasks = [asyncio.create_task(asyncio.to_thread(current_id)) for _ in range(2)]
+        await asyncio.sleep(0)
+        return {"ids": [before, *await asyncio.gather(*tasks), current_id()]}
+
+    client = app.test_client()
+    assert client.get("/async", headers=as_("alice")).json == {"ids": ["alice"] * 4}
+    assert client.get("/async").json == {"ids": [None] * 4}
+    assert audit.current() is None
+
+
+def sqlalchemy_app(uri: str = "postgresql+psycopg://") -> tuple[Flask, SQLAlchemy]:
+    app = Flask(__name__)
+    app.config["SQLALCHEMY_DATABASE_URI"] = uri
+    return app, SQLAlchemy()
+
+
+def test_sqlalchemy_needs_db_initialized_on_the_app_first() -> None:
+    app, db = sqlalchemy_app()
+    with pytest.raises(RuntimeError, match=r"db\.init_app\(app\) first"):
+        Auditstream(app, actor=header_actor, sqlalchemy=db)
+    assert "auditstream" not in app.extensions
+    # Another SQLAlchemy instance than the one initialized on the app.
+    db.init_app(app)
+    with pytest.raises(RuntimeError, match=r"db\.init_app\(app\) first"):
+        Auditstream().init_app(app, actor=header_actor, sqlalchemy=SQLAlchemy())
+    Auditstream(app, actor=header_actor, sqlalchemy=db)
+    assert "auditstream" in app.extensions
+
+
+def test_sqlalchemy_engines_on_another_driver_are_refused() -> None:
+    app, db = sqlalchemy_app("sqlite://")
+    db.init_app(app)
+    with pytest.raises(UnsupportedDriverError, match="sqlite"):
+        Auditstream(app, actor=header_actor, sqlalchemy=db)
+    assert "auditstream" not in app.extensions
