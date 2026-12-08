@@ -1,5 +1,7 @@
 """psycopg 3 integration (DESIGN 3.1 and 3.2): every statement sent inside a scope carries the
-scope's tag, and no statement that may carry a tag is ever prepared on the server.
+scope's tag, and no statement that may carry a tag is ever prepared on the server. Its text
+still fills psycopg's prepare counters (`prepared_max` texts): with many actors, the counts of
+untagged statements are pushed out, and those are prepared later or never.
 
 Use `AuditConnection` / `AsyncAuditConnection` as the connection class, or `instrument(conn)` an
 existing connection::
