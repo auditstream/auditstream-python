@@ -1,4 +1,5 @@
-"""Smoke tests of the installed wheel: the core API only, with no database and no extra.
+"""Smoke tests of the installed wheel: the core API, and the import of the Flask extension from
+its extra, with no database.
 
 The gate and CI copy this directory out of the source tree and run it with the Python of a clean
 virtual environment where only the built wheel is installed, so `auditstream` can only come from
@@ -81,7 +82,7 @@ import sys
 tried = []
 class Finder:
     def find_spec(self, name, path=None, target=None):
-        if name.split(".")[0] in {"psycopg", "psycopg2", "psycopg_pool", "sqlalchemy"}:
+        if name.split(".")[0] in {"flask", "psycopg", "psycopg2", "psycopg_pool", "sqlalchemy"}:
             tried.append(name)
         return None
 sys.meta_path.insert(0, Finder())
@@ -95,6 +96,19 @@ def test_the_core_never_tries_to_import_a_driver() -> None:
         [sys.executable, "-c", NO_DRIVER], capture_output=True, text=True, check=True
     )
     assert result.stdout.strip() == ""
+
+
+def test_the_flask_extension_comes_from_the_wheel_with_its_extra() -> None:
+    """The gate installs the wheel with its extras; Flask comes from the `flask` extra."""
+    requires = importlib.metadata.requires("auditstream") or []
+    assert any(
+        r.startswith("flask") and "extra == 'flask'" in r.replace('"', "'") for r in requires
+    ), requires
+    import auditstream.flask  # noqa: PLC0415
+
+    module = Path(auditstream.flask.__file__).resolve()
+    assert module.parent == Path(auditstream.__file__).resolve().parent
+    assert issubclass(auditstream.flask.ActorRequiredError, InvalidActorError)
 
 
 def test_every_public_name_is_importable() -> None:

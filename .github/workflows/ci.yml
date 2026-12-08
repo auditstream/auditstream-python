@@ -133,7 +133,7 @@ jobs:
           persist-credentials: false
       - run: pipx install "uv==$UV_VERSION"
       - run: uv build --out-dir "$RUNNER_TEMP/dist"
-      - name: Install the bare wheel in a clean venv, without any extra
+      - name: Install the bare wheel in a clean venv, check the core, then add its extras
         run: |
           set -euo pipefail
           wheel="$(ls "$RUNNER_TEMP"/dist/*.whl)"
@@ -145,6 +145,10 @@ jobs:
             uv pip install --python "$venv/bin/python" "auditstream @ file://$wheel" pytest
             "$venv/bin/python" -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('psycopg') is not None)"
             (cd / && "$venv/bin/python" -c "import auditstream; assert '/site-packages/' in auditstream.__file__")
+            # Then the extras the wheel declares, as the local gate installs them: the smoke tests
+            # import `auditstream.flask`, which needs the `flask` extra.
+            extras="$("$venv/bin/python" -c "import importlib.metadata as m; print(','.join(m.metadata('auditstream').get_all('Provides-Extra') or []))")"
+            uv pip install --python "$venv/bin/python" "auditstream[$extras] @ file://$wheel"
           done
       - name: Smoke tests on the installed wheel, from a copy outside the tree
         run: |
