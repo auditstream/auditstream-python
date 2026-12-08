@@ -86,9 +86,9 @@ apool = AsyncConnectionPool(dsn, connection_class=AsyncAuditConnection)
 called. A statement that carries a tag is never prepared on the server, whatever
 `prepare_threshold` is. On Python 3.14 with psycopg 3.3, template strings work as queries:
 psycopg converts them as usual and the resulting text is tagged. Not tagged: server-side cursors
-(`conn.cursor(name=...)`; use `SET_CONFIG_SQL` if functions they run write rows) and psycopg's
-own `BEGIN`/`COMMIT`/`SAVEPOINT`, which write nothing. Behind PgBouncer before 1.21 or with
-`max_prepared_statements = 0`, use `prepare_threshold=None`.
+(`conn.cursor(name=...)`) and psycopg's own `BEGIN`/`COMMIT`/`SAVEPOINT`; see
+[Writes that carry no tag](#writes-that-carry-no-tag) for the writes they make. Behind PgBouncer
+before 1.21 or with `max_prepared_statements = 0`, use `prepare_threshold=None`.
 
 Two cursors bypass the audited factory and are not tagged either. A cursor constructed directly,
 `ClientCursor(conn)` or `AsyncClientCursor(conn)`: use `conn.cursor()` (set `conn.cursor_factory`)
@@ -115,7 +115,8 @@ pool = ThreadedConnectionPool(1, 4, dsn, connection_factory=AuditConnection)
 active when they are called; `extras.execute_batch` and `execute_values` too, one tag per page.
 psycopg2 never prepares statements on the server. Template strings cannot run on psycopg2:
 inside a scope they raise `UnsupportedQueryError`. Not tagged: named cursors
-(`conn.cursor(name=...)`), `copy_to`, and psycopg2's own `BEGIN`/`COMMIT`.
+(`conn.cursor(name=...)`), `copy_to`, and psycopg2's own `BEGIN`/`COMMIT`; see
+[Writes that carry no tag](#writes-that-carry-no-tag) for the writes they make.
 `instrument(conn)` audits an existing connection's current cursor class only: a
 `cursor_factory` set on it later, which a pool keeps for later borrowers, or passed to
 `conn.cursor()`, is not audited. Prefer `connect()` or `AuditConnection`, which audit those too.
@@ -125,6 +126,26 @@ A cursor constructed directly, `extensions.cursor(conn)`, is not tagged: use `co
 On both drivers a cursor class of your own (`cursor_factory`) is audited by placing the SDK right
 above the driver's own cursor: your methods run first, so a comment they append to the query (a
 tracing commenter such as sqlcommenter) comes before the actor tag, which stays the final comment.
+
+## Writes that carry no tag
+
+A change records the actor of the statement the server is running when the row changes. These
+writes happen while it runs a statement that carries no tag, so they record a NULL actor even
+inside a scope:
+
+- Deferred constraint triggers and any other write fired at commit: they run during the
+  driver's own `COMMIT`, which is not tagged. This includes SQLAlchemy's `session.commit()` and
+  the commit at the end of a Flask request.
+- `WITH HOLD` cursors (`conn.cursor(name=..., withhold=True)`): the functions they run write
+  when the transaction of the `DECLARE` commits, before any `FETCH`. On an autocommit connection
+  that is the `DECLARE` itself.
+- Server-side cursors (`conn.cursor(name=...)`, SQLAlchemy `stream_results=True` and
+  `yield_per`): the functions they run write at each `FETCH`.
+
+Inside an explicit transaction, `SET_CONFIG_SQL` with `audit.set_config_value()` sets the actor
+for the rest of the transaction, its `COMMIT` included, and covers all three. An autocommit
+connection has no transaction for it: run `SET_CONFIG_SQL` there and a `WITH HOLD` cursor still
+records NULL, so declare such a cursor inside an explicit transaction.
 
 ## SQLAlchemy
 
